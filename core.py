@@ -208,6 +208,13 @@ SNAP_MAX = 120        # décalage maximal accepté entre la position lue et le s
 SNAP_FLAG = 120       # au-delà, la ligne est signalée dans VÉRIFIER
 
 
+def _bold(g, x, y, w, h):
+    """Vrai si la zone est surtout faite de traits épais et noirs (texte), faux pour un symbole à trait fin."""
+    reg = g[max(y - 2, 0):y + h + 2, max(x - 2, 0):x + w + 2]
+    a = int((reg < 200).sum())
+    return a > 0 and (int((reg < 80).sum()) / a) > 0.6
+
+
 def _symbol_candidates(src, td, cx, cy, dpi):
     """Repère les symboles (contours fermés à peu près carrés, 16 à 42 px) autour d'un point."""
     x0, y0 = max(0, int(cx - SNAP_R)), max(0, int(cy - SNAP_R))
@@ -222,6 +229,8 @@ def _symbol_candidates(src, td, cx, cy, dpi):
         x, y, w, h = cv2.boundingRect(c)
         if not (17 <= w <= 44 and 17 <= h <= 44) or not (0.8 <= w / h <= 1.25):
             continue
+        if _bold(g, x, y, w, h):          # texte (ex. chaînage « 01+20 »), pas un symbole
+            continue
         out.append((x0 + x + w / 2.0, y0 + y + h / 2.0, max(w, h)))
     # puisards (disques hachurés collés au trait de bordure): détection de cercles de ~28 px
     # (fenêtre réduite de 130 px de rayon: la détection est plus fiable sur une petite zone)
@@ -233,6 +242,12 @@ def _symbol_candidates(src, td, cx, cy, dpi):
     if hc is not None:
         for a, b, rr in hc[0]:
             ax, ay = x0 + wx0 + float(a), y0 + wy0 + float(b)
+            yy, xx = np.ogrid[:sub.shape[0], :sub.shape[1]]
+            ink = int((sub[((xx - a) ** 2 + (yy - b) ** 2) <= max(rr - 3.0, 2.0) ** 2] < 200).sum())
+            if ink < 20:          # un chiffre ou une lettre (« 0 ») n'a rien à l'intérieur
+                continue
+            if _bold(g, int(wx0 + a - rr), int(wy0 + b - rr), int(2 * rr), int(2 * rr)):
+                continue
             if all((ax - e[0]) ** 2 + (ay - e[1]) ** 2 > 12 ** 2 for e in out):
                 out.append((ax, ay, 28.0))
     # bouches à clé collées à un texte ou à un trait (contour fusionné): petits cercles de ~19 px
