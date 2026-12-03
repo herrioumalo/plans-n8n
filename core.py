@@ -258,10 +258,10 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
     cv.save()
     buf.seek(0)
 
-    page.merge_page(PdfReader(buf).pages[0])
     out = io.BytesIO()
     w = PdfWriter()
-    w.add_page(page)
+    wpage = w.add_page(page)  # la page doit appartenir à un writer (pypdf >= 7)
+    wpage.merge_page(PdfReader(buf).pages[0])
     w.write(out)
 
     counts = Counter(r["type"] for r in rows)

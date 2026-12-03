@@ -3,6 +3,6 @@ uvicorn
 python-multipart
 pillow
 numpy
-pypdf
+pypdf>=6,<7
 reportlab
 opencv-python-headless
