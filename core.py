@@ -220,6 +220,14 @@ def _symbol_candidates(src, td, cx, cy, dpi):
     x0, y0 = max(0, int(cx - SNAP_R)), max(0, int(cy - SNAP_R))
     img = render(src, td, dpi, (x0, y0, 2 * SNAP_R, 2 * SNAP_R))
     g = np.array(img.convert("L"))
+    rgb = np.array(img).astype(int)
+    street = np.all(np.abs(rgb - np.array(STREET_RGB)) <= STREET_TOL + 4, axis=2)
+
+    def on_street(x, y, w, h):
+        """Un symbole de service est posé sur la chaussée (fond bleu-gris), pas sur un texte hors rue."""
+        reg = street[max(y - 6, 0):y + h + 6, max(x - 6, 0):x + w + 6]
+        return reg.size > 0 and float(reg.mean()) >= 0.25
+
     mask = cv2.dilate((g < 200).astype(np.uint8), np.ones((3, 3), np.uint8))   # traits fins des symboles
     cnts, hier = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     out = []
@@ -230,6 +238,8 @@ def _symbol_candidates(src, td, cx, cy, dpi):
         if not (17 <= w <= 44 and 17 <= h <= 44) or not (0.8 <= w / h <= 1.25):
             continue
         if _bold(g, x, y, w, h):          # texte (ex. chaînage « 01+20 »), pas un symbole
+            continue
+        if not on_street(x, y, w, h):
             continue
         out.append((x0 + x + w / 2.0, y0 + y + h / 2.0, max(w, h)))
     # puisards (disques hachurés collés au trait de bordure): détection de cercles de ~28 px
@@ -247,6 +257,8 @@ def _symbol_candidates(src, td, cx, cy, dpi):
             if ink < 20:          # un chiffre ou une lettre (« 0 ») n'a rien à l'intérieur
                 continue
             if _bold(g, int(wx0 + a - rr), int(wy0 + b - rr), int(2 * rr), int(2 * rr)):
+                continue
+            if not on_street(int(wx0 + a - rr), int(wy0 + b - rr), int(2 * rr), int(2 * rr)):
                 continue
             if all((ax - e[0]) ** 2 + (ay - e[1]) ** 2 > 12 ** 2 for e in out):
                 out.append((ax, ay, 28.0))
@@ -271,6 +283,8 @@ def _symbol_candidates(src, td, cx, cy, dpi):
                 if win.size and win.min() < 200:
                     ring += 1
             if ring < 16:
+                continue
+            if not on_street(int(wx0 + a - rr), int(wy0 + b - rr), int(2 * rr), int(2 * rr)):
                 continue
             if all((ax - e[0]) ** 2 + (ay - e[1]) ** 2 > 18 ** 2 for e in out):
                 out.append((ax, ay, 19.0))
@@ -399,6 +413,8 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
 
     rows = []
     for g in dedupe(detections, dpi):
+        if str(g["id"]).upper().startswith("REHAB"):      # repères de réhabilitation, pas des services
+            continue
         t, col = classify(g["id"], g["code"])
         reasons = list(g["notes"])
         if g["conf"] < CONF_MIN:
