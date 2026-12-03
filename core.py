@@ -179,6 +179,9 @@ def dedupe(dets, dpi=DPI):
                 n = g["_n"]
                 g["x_px"] = (g["x_px"] * n + d["x_px"]) / (n + 1)
                 g["y_px"] = (g["y_px"] * n + d["y_px"]) / (n + 1)
+                if g.get("lx") is not None and d.get("lx") is not None:
+                    g["lx"] = (g["lx"] * n + d["lx"]) / (n + 1)
+                    g["ly"] = (g["ly"] * n + d["ly"]) / (n + 1)
                 g["_n"] = n + 1
                 if g["code"] != d["code"]:
                     g["conf"] = min(g["conf"], d["conf"], 0.5)
@@ -196,6 +199,177 @@ def dedupe(dets, dpi=DPI):
             g["conf"] = min(g["conf"], 0.6)
             g["notes"].append("identifiant présent à plusieurs endroits")
     return groups
+
+
+
+# ---------- ajustement des cercles sur les vrais symboles ----------
+SNAP_R = 190          # rayon de recherche autour de la position lue (px à 150 dpi)
+SNAP_MAX = 120        # décalage maximal accepté entre la position lue et le symbole
+SNAP_FLAG = 120       # au-delà, la ligne est signalée dans VÉRIFIER
+
+
+def _symbol_candidates(src, td, cx, cy, dpi):
+    """Repère les symboles (contours fermés à peu près carrés, 16 à 42 px) autour d'un point."""
+    x0, y0 = max(0, int(cx - SNAP_R)), max(0, int(cy - SNAP_R))
+    img = render(src, td, dpi, (x0, y0, 2 * SNAP_R, 2 * SNAP_R))
+    g = np.array(img.convert("L"))
+    mask = cv2.dilate((g < 200).astype(np.uint8), np.ones((3, 3), np.uint8))   # traits fins des symboles
+    cnts, hier = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    out = []
+    for i, c in enumerate(cnts if hier is not None else []):
+        if hier[0][i][3] != -1 or hier[0][i][2] == -1:      # contour extérieur avec au moins un trou
+            continue
+        x, y, w, h = cv2.boundingRect(c)
+        if not (17 <= w <= 44 and 17 <= h <= 44) or not (0.8 <= w / h <= 1.25):
+            continue
+        out.append((x0 + x + w / 2.0, y0 + y + h / 2.0, max(w, h)))
+    # puisards (disques hachurés collés au trait de bordure): détection de cercles de ~28 px
+    # (fenêtre réduite de 130 px de rayon: la détection est plus fiable sur une petite zone)
+    wx0, wy0 = max(0, int(cx - x0) - 130), max(0, int(cy - y0) - 130)
+    sub = g[wy0:wy0 + 260, wx0:wx0 + 260]
+    gb = cv2.GaussianBlur(sub, (3, 3), 0)
+    hc = cv2.HoughCircles(gb, cv2.HOUGH_GRADIENT, dp=1, minDist=14, param1=100, param2=14,
+                          minRadius=11, maxRadius=17)
+    if hc is not None:
+        for a, b, rr in hc[0]:
+            ax, ay = x0 + wx0 + float(a), y0 + wy0 + float(b)
+            if all((ax - e[0]) ** 2 + (ay - e[1]) ** 2 > 12 ** 2 for e in out):
+                out.append((ax, ay, 28.0))
+    # bouches à clé collées à un texte ou à un trait (contour fusionné): petits cercles de ~19 px
+    hs = cv2.HoughCircles(gb, cv2.HOUGH_GRADIENT, dp=1, minDist=10, param1=100, param2=11,
+                          minRadius=7, maxRadius=11)
+    if hs is not None:
+        for a, b, rr in hs[0]:
+            ax, ay = x0 + wx0 + float(a), y0 + wy0 + float(b)
+            # un vrai symbole a un trait à l'intérieur (corde, croix); une lettre « 0 » ou « O » n'en a pas
+            yy, xx = np.ogrid[:sub.shape[0], :sub.shape[1]]
+            inner = ((xx - a) ** 2 + (yy - b) ** 2) <= max(rr - 3.0, 2.0) ** 2
+            ink = int((sub[inner] < 200).sum())
+            if not (22 <= ink <= 42):      # corde ou croix à l'intérieur, mais pas de lettre pleine
+                continue
+            # le contour doit être un anneau presque complet (les lettres ne le sont pas)
+            ring = 0
+            for k in range(24):
+                ang = 2 * np.pi * k / 24
+                px, py = int(round(a + rr * np.cos(ang))), int(round(b + rr * np.sin(ang)))
+                win = sub[max(py - 1, 0):py + 2, max(px - 1, 0):px + 2]
+                if win.size and win.min() < 200:
+                    ring += 1
+            if ring < 16:
+                continue
+            if all((ax - e[0]) ** 2 + (ay - e[1]) ** 2 > 18 ** 2 for e in out):
+                out.append((ax, ay, 19.0))
+    return out
+
+
+def _hungarian(cost):
+    """Affectation optimale (rows <= cols), coût total minimal. Renvoie, pour chaque ligne, l'indice de colonne."""
+    n, m = len(cost), len(cost[0])
+    INF = float("inf")
+    u, v, p, way = [0.0] * (n + 1), [0.0] * (m + 1), [0] * (m + 1), [0] * (m + 1)
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [INF] * (m + 1)
+        used = [False] * (m + 1)
+        while True:
+            used[j0] = True
+            i0, delta, j1 = p[j0], INF, 0
+            for j in range(1, m + 1):
+                if not used[j]:
+                    cur = cost[i0 - 1][j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j], way[j] = cur, j0
+                    if minv[j] < delta:
+                        delta, j1 = minv[j], j
+            for j in range(m + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    res = [-1] * n
+    for j in range(1, m + 1):
+        if p[j]:
+            res[p[j] - 1] = j - 1
+    return res
+
+
+def _fits(r, c):
+    # les bouches à clé sont petites (~19 px), regards et puisards plus grands (~28 px)
+    if r["type"].startswith(("BV", "BG")):
+        return c[2] <= 23
+    if r["type"].endswith("_CONT"):
+        return True
+    return c[2] >= 24
+
+
+LABEL_MAX = 110       # distance maximale étiquette -> symbole
+BIG = 1e6
+
+
+def assign_symbols(rows, cands):
+    """Associe chaque ligne à un symbole (un pour un, coût global minimal).
+    Coût = distance étiquette-symbole (si l'étiquette est connue) + 0,25 x distance position lue-symbole."""
+    n, m = len(rows), len(cands)
+    if n == 0 or m == 0:
+        return {}
+    size = max(n, m)
+    cost = [[BIG] * size for _ in range(size)]
+    for i, r in enumerate(rows):
+        for j, c in enumerate(cands):
+            dp = ((c[0] - r["x_px"]) ** 2 + (c[1] - r["y_px"]) ** 2) ** 0.5
+            if not _fits(r, c):
+                continue
+            if r.get("lx") is not None:
+                dl = ((c[0] - r["lx"]) ** 2 + (c[1] - r["ly"]) ** 2) ** 0.5
+                if dl > LABEL_MAX and dp > SNAP_MAX:
+                    continue
+                cost[i][j] = dl + 0.25 * dp
+            else:
+                if dp > SNAP_MAX:
+                    continue
+                cost[i][j] = dp
+    res = _hungarian(cost)
+    out = {}
+    for i in range(n):
+        j = res[i]
+        if 0 <= j < m and cost[i][j] < BIG:
+            out[i] = j
+    return out
+
+
+def snap_rows(pdf_bytes, rows, dpi=DPI):
+    """Accroche chaque position lue au symbole correspondant sur le plan."""
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "plan.pdf")
+        with open(src, "wb") as f:
+            f.write(pdf_bytes)
+        cands = []
+        for r in rows:
+            for c in _symbol_candidates(src, td, r["x_px"], r["y_px"], dpi):
+                if all((c[0] - e[0]) ** 2 + (c[1] - e[1]) ** 2 > 12 ** 2 for e in cands):
+                    cands.append(c)
+    match = assign_symbols(rows, cands)
+    for i, r in enumerate(rows):
+        if i in match:
+            c = cands[match[i]]
+            d = ((c[0] - r["x_px"]) ** 2 + (c[1] - r["y_px"]) ** 2) ** 0.5
+            r["x_px"], r["y_px"] = round(c[0]), round(c[1])
+            if d > SNAP_FLAG and r.get("lx") is None:
+                r["raisons"] = (r["raisons"] + "; " if r["raisons"] else "") + f"position corrigée de {int(d)} px"
+        else:
+            r["raisons"] = (r["raisons"] + "; " if r["raisons"] else "") + "symbole non retrouvé, position approximative"
+    return rows
 
 
 # ---------- annotation ----------
@@ -218,8 +392,14 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
             reasons.append("nomenclature inconnue ou incomplète")
         rows.append({"id": g["id"], "code": g["code"], "type": t, "couleur": col,
                      "x_px": round(g["x_px"]), "y_px": round(g["y_px"]),
-                     "conf": round(g["conf"], 2), "raisons": "; ".join(reasons)})
+                     "conf": round(g["conf"], 2), "raisons": "; ".join(reasons),
+                     "lx": g.get("lx"), "ly": g.get("ly")})
 
+    try:
+        rows = snap_rows(pdf_bytes, rows, dpi)
+    except Exception as e:   # l'ajustement ne doit jamais empêcher l'annotation
+        for r in rows:
+            r["raisons"] = (r["raisons"] + "; " if r["raisons"] else "") + "ajustement impossible"
     buf = io.BytesIO()
     cv = canvas.Canvas(buf, pagesize=(PW + llx, PH + lly))
     cv.translate(llx, lly)
