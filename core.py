@@ -3,6 +3,7 @@ import base64, io, json, os, re, subprocess, tempfile
 from collections import Counter
 
 import cv2
+import fitz  # PyMuPDF: texte et géométrie vectorielle du PDF
 import numpy as np
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
@@ -444,33 +445,171 @@ def assign_symbols(rows, cands):
     return out
 
 
+def _pt_dist(a, b):
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+
+
+def _vector_geometry(page):
+    """Retourne les segments et centres de formes circulaires en points PDF (origine haut-gauche)."""
+    segments, circles = [], []
+    for path in page.get_drawings():
+        rect = path.get("rect")
+        if rect and 2.0 <= rect.width <= 30.0 and 2.0 <= rect.height <= 30.0:
+            ratio = rect.width / max(rect.height, 1e-6)
+            if 0.65 <= ratio <= 1.55:
+                circles.append((rect.x0 + rect.width / 2, rect.y0 + rect.height / 2,
+                                max(rect.width, rect.height) / 2))
+        for item in path.get("items", []):
+            if item[0] == "l":
+                p1, p2 = item[1], item[2]
+                if _pt_dist((p1.x, p1.y), (p2.x, p2.y)) >= 1.0:
+                    segments.append(((p1.x, p1.y), (p2.x, p2.y)))
+    return segments, circles
+
+
+def _label_boxes(page, ident):
+    """Repère l'identifiant exact ou ses fragments dans la couche texte vectorielle."""
+    target = norm_id(ident)
+    out = []
+    for x0, y0, x1, y1, text, *_ in page.get_text("words"):
+        token = norm_id(text)
+        if token and (token == target or (len(token) >= 2 and token in target)):
+            out.append((fitz.Rect(x0, y0, x1, y1), 1.0 if token == target else 0.65))
+    return out
+
+
+def _follow_leader(label_rect, segments, max_gap=3.0, max_length=110.0):
+    """Suit un graphe de segments depuis une étiquette jusqu'à l'extrémité du trait de rappel."""
+    seed = (label_rect.x0 + label_rect.width / 2, label_rect.y0 + label_rect.height / 2)
+    near = []
+    for i, (a, b) in enumerate(segments):
+        d = min(_pt_dist(seed, a), _pt_dist(seed, b))
+        # Accepte aussi un segment qui part du bord de la boîte texte.
+        edge_d = min(abs(a[0]-label_rect.x0), abs(a[0]-label_rect.x1),
+                     abs(a[1]-label_rect.y0), abs(a[1]-label_rect.y1))
+        if d <= 35.0 or (edge_d <= 4.0 and label_rect.contains(fitz.Point(a[0], a[1]))):
+            near.append((d, i, a, b))
+    if not near:
+        return None
+    _, idx, a, b = min(near, key=lambda z: z[0])
+    used, chain = {idx}, [a, b]
+    current = b if _pt_dist(seed, a) < _pt_dist(seed, b) else a
+    travelled = _pt_dist(a, b)
+    while travelled < max_length:
+        nxt = None
+        for j, (u, v) in enumerate(segments):
+            if j in used:
+                continue
+            du, dv = _pt_dist(current, u), _pt_dist(current, v)
+            if min(du, dv) <= max_gap:
+                other = v if du <= dv else u
+                score = min(du, dv)
+                if nxt is None or score < nxt[0]:
+                    nxt = (score, j, other)
+        if nxt is None:
+            break
+        gap, j, other = nxt
+        used.add(j)
+        travelled += gap + _pt_dist(current, other)
+        current = other
+        chain.append(current)
+    return max(chain, key=lambda p: _pt_dist(seed, p))
+
+
+def _local_center(page, center_pt, expected_type, dpi=600, radius_pt=22.0):
+    """Contrôle OpenCV à 600 dpi et renvoie le centre du contour le plus plausible."""
+    clip = fitz.Rect(center_pt[0]-radius_pt, center_pt[1]-radius_pt,
+                     center_pt[0]+radius_pt, center_pt[1]+radius_pt) & page.rect
+    scale = dpi / 72.0
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip,
+                          colorspace=fitz.csGRAY, alpha=False)
+    g = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+    bw = cv2.threshold(g, 185, 255, cv2.THRESH_BINARY_INV)[1]
+    bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    contours, _ = cv2.findContours(bw, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    expected_small = str(expected_type).startswith(("BV", "BG"))
+    best = None
+    cx0, cy0 = pix.width/2, pix.height/2
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        per = cv2.arcLength(cnt, True)
+        if area < 18 or per <= 0:
+            continue
+        x, y, w, h = cv2.boundingRect(cnt)
+        if not (4 <= w <= 150 and 4 <= h <= 150):
+            continue
+        ratio = w / max(h, 1)
+        circularity = 4*np.pi*area/(per*per)
+        if not (0.45 <= ratio <= 2.1 and circularity >= 0.18):
+            continue
+        m = cv2.moments(cnt)
+        if not m["m00"]:
+            continue
+        cx, cy = m["m10"]/m["m00"], m["m01"]/m["m00"]
+        dist = ((cx-cx0)**2 + (cy-cy0)**2)**0.5
+        size_penalty = abs(max(w,h) - (16 if expected_small else 28) * dpi / 150.0) * 0.12
+        score = dist + size_penalty - 8*circularity
+        if best is None or score < best[0]:
+            best = (score, cx, cy, circularity)
+    if best is None:
+        return None
+    _, cx, cy, circ = best
+    return (clip.x0 + cx/scale, clip.y0 + cy/scale, circ)
+
+
 def snap_rows(pdf_bytes, rows, dpi=DPI):
-    """Accroche chaque position lue au symbole correspondant sur le plan."""
-    with tempfile.TemporaryDirectory() as td:
-        src = os.path.join(td, "plan.pdf")
-        with open(src, "wb") as f:
-            f.write(pdf_bytes)
-        cands = []
-        for reg in _regions([(r["x_px"], r["y_px"]) for r in rows]):
-            x0, y0 = max(0, int(reg["x0"])), max(0, int(reg["y0"]))
-            w, h = int(reg["x1"] - x0), int(reg["y1"] - y0)
-            img = render(src, td, dpi, (x0, y0, w, h))
-            g = np.array(img.convert("L"))
-            street = _street_mask(np.asarray(img), tolerance=STREET_TOL + 4)
-            del img
-            for c in _candidates_in_region(g, street, x0, y0, reg["pts"]):
-                if all((c[0] - e[0]) ** 2 + (c[1] - e[1]) ** 2 > 12 ** 2 for e in cands):
-                    cands.append(c)
-    match = assign_symbols(rows, cands)
-    for i, r in enumerate(rows):
-        if i in match:
-            c = cands[match[i]]
-            d = ((c[0] - r["x_px"]) ** 2 + (c[1] - r["y_px"]) ** 2) ** 0.5
-            r["x_px"], r["y_px"] = round(c[0]), round(c[1])
-            if d > SNAP_FLAG and r.get("lx") is None:
-                r["raisons"] = (r["raisons"] + "; " if r["raisons"] else "") + f"position corrigée de {int(d)} px"
-        else:
-            r["raisons"] = (r["raisons"] + "; " if r["raisons"] else "") + "symbole non retrouvé, position approximative"
+    """Vecteurs + trait de rappel + contrôle local OpenCV à 600 dpi.
+
+    Les coordonnées finales restent en pixels à ``dpi`` pour compatibilité avec annotate().
+    Aucun déplacement n'est appliqué si la géométrie reste ambiguë.
+    """
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    page = doc[0]
+    segments, vector_symbols = _vector_geometry(page)
+    px_to_pt = 72.0 / dpi
+    used = set()
+
+    for r in rows:
+        approx = (float(r["x_px"]) * px_to_pt, float(r["y_px"]) * px_to_pt)
+        proposals = []
+        for box, text_conf in _label_boxes(page, r.get("id", "")):
+            endpoint = _follow_leader(box, segments)
+            if endpoint:
+                proposals.append((endpoint, 0.94 * text_conf, "vecteur+trait"))
+            proposals.append(((box.x0+box.width/2, box.y0+box.height/2),
+                              0.55 * text_conf, "texte"))
+
+        # Centre vectoriel proche de l'extrémité du rappel, sinon proche de l'estimation.
+        anchor = max(proposals, key=lambda z: z[1])[0] if proposals else approx
+        near = [(i, s, _pt_dist(anchor, s[:2])) for i, s in enumerate(vector_symbols)
+                if i not in used and _pt_dist(anchor, s[:2]) <= 35.0]
+        if near:
+            i, sym, d = min(near, key=lambda z: z[2])
+            proposals.append((sym[:2], 0.98 if d <= 8 else 0.90, "symbole vectoriel"))
+
+        candidate, conf, method = max(proposals, key=lambda z: z[1]) if proposals else (approx, 0.35, "approximation")
+        refined = _local_center(page, candidate, r.get("type", ""), dpi=600)
+        if refined and _pt_dist(candidate, refined[:2]) <= 10.0:
+            candidate = refined[:2]
+            conf = min(0.995, conf + 0.015)
+            method += "+contrôle local 600 dpi"
+
+        # Garde-fou: ne pas sauter vers un autre service éloigné.
+        displacement = _pt_dist(approx, candidate)
+        if displacement > 40.0 or conf < 0.82:
+            r["raisons"] = (r.get("raisons", "") + "; " if r.get("raisons") else "") + \
+                            "position vectorielle ambiguë, estimation conservée"
+            r["position_method"] = "approximation conservée"
+            r["position_confidence"] = round(conf, 3)
+            continue
+
+        r["x_px"] = round(candidate[0] / px_to_pt, 2)
+        r["y_px"] = round(candidate[1] / px_to_pt, 2)
+        r["position_method"] = method
+        r["position_confidence"] = round(conf, 3)
+        if near:
+            used.add(min(near, key=lambda z: z[2])[0])
+    doc.close()
     return rows
 
 
