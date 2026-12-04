@@ -91,6 +91,8 @@ def make_tiles(pdf_bytes):
     reader = PdfReader(io.BytesIO(pdf_bytes))
     box = reader.pages[0].mediabox
     w_pt, h_pt = float(box.width), float(box.height)
+    if int(reader.pages[0].rotation or 0) % 180 == 90:     # page pivotée (/Rotate 90 ou 270) : le rendu est dans l'autre sens
+        w_pt, h_pt = h_pt, w_pt
     W, H = round(w_pt * DPI / 72), round(h_pt * DPI / 72)
     x_lim, y_lim = int(W * ZONE_X1), int(H * ZONE_Y1)
     sc = DPI / DET_DPI
@@ -602,6 +604,8 @@ def _raster_snap(pdf_bytes, rows, dpi=DPI):
 def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
     reader = PdfReader(io.BytesIO(pdf_bytes))
     page = reader.pages[0]
+    if int(page.rotation or 0) % 360:      # page pivotée : on applique la rotation au contenu pour que les cercles s'alignent
+        page.transfer_rotation_to_content()
     llx, lly = float(page.mediabox.left), float(page.mediabox.bottom)
     PW, PH = float(page.mediabox.width), float(page.mediabox.height)
     s = PW / 3456.0
