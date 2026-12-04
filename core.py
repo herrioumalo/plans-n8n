@@ -13,7 +13,7 @@ Image.MAX_IMAGE_PIXELS = None
 DPI = 150
 TILE = 1600
 OVERLAP = 200
-STREET_RGB = (225, 237, 236)      # remplissage bleu-gris des chaussées
+STREET_COLORS = [(225, 237, 236), (219, 219, 219)]   # remplissage des chaussées (bleu-gris, puis gris)
 STREET_TOL = 6
 MIN_STREET_RATIO = 0.004          # une tuile est lue si >= 0,4 % de chaussée
 # Zone du plan (fraction de la page): exclut le cartouche à droite et la bande de symboles en bas
@@ -103,18 +103,22 @@ def make_tiles(pdf_bytes):
         # 1) repérage des zones de rue sur une image basse résolution
         det = render(src, td, DET_DPI)
         xl, yl = int(det.width * ZONE_X1), int(det.height * ZONE_Y1)
-        ref = np.array(STREET_RGB, dtype=np.int16)
         arr = np.asarray(det.crop((0, 0, xl, yl)), dtype=np.int16)
-        mask = ((np.abs(arr - ref) <= STREET_TOL).all(axis=2)).astype(np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-        n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         bands = []
-        for i in range(1, n):
-            x, y, w, h, area = (int(v) for v in stats[i])
-            if area * sc * sc < MIN_BAND_AREA:
-                continue
-            bands.append((max(0, int(x * sc) - BAND_PAD), max(0, int(y * sc) - BAND_PAD),
-                          min(x_lim, int((x + w) * sc) + BAND_PAD), min(y_lim, int((y + h) * sc) + BAND_PAD)))
+        # couleur de chaussée : bleu-gris (anciens gabarits), sinon gris (gabarit 2025)
+        for rgb in STREET_COLORS:
+            ref = np.array(rgb, dtype=np.int16)
+            mask = ((np.abs(arr - ref) <= STREET_TOL).all(axis=2)).astype(np.uint8)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+            n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            for i in range(1, n):
+                x, y, w, h, area = (int(v) for v in stats[i])
+                if area * sc * sc < MIN_BAND_AREA:
+                    continue
+                bands.append((max(0, int(x * sc) - BAND_PAD), max(0, int(y * sc) - BAND_PAD),
+                              min(x_lim, int((x + w) * sc) + BAND_PAD), min(y_lim, int((y + h) * sc) + BAND_PAD)))
+            if bands:
+                break
         bands.sort(key=lambda b: (b[1], b[0]))
 
         # 2) chaque zone est rasterisée à 150 dpi puis découpée en tuiles qui se chevauchent
@@ -131,13 +135,48 @@ def make_tiles(pdf_bytes):
             del strip
 
         cx, cy = int(W * 0.86), int(H * 0.82)
-        cart = render(src, td, DPI, (cx, cy, W - cx, int(H * 0.955) - cy))
-        tx0, ty0 = int(W * TECH_X0), int(H * TECH_Y0)
-        tech = render(src, td, DPI, (tx0, ty0, int(W * TECH_X1) - tx0, int(H * TECH_Y1) - ty0))
+        cart = render(src, td, DPI, (cx, cy, W - cx, int(H * 0.995) - cy))
+        fx0, fy0, fx1, fy1, plan_no = _text_info(pdf_bytes)
+        tx0, ty0 = int(W * fx0), int(H * fy0)
+        tech = render(src, td, DPI, (tx0, ty0, int(W * fx1) - tx0, int(H * fy1) - ty0))
     return {"page": {"w_pt": w_pt, "h_pt": h_pt, "dpi": DPI, "w_px": W, "h_px": H},
-            "bands": len(bands), "tiles": tiles,
+            "bands": len(bands), "tiles": tiles, "plan_no": plan_no,
             "cartouche": {"mime": "image/jpeg", "image_b64": _b64_jpeg(cart)},
             "technique": {"mime": "image/jpeg", "image_b64": _b64_jpeg(tech, 85)}}
+
+
+def _text_info(pdf_bytes):
+    """Cadre de l'encadré TECHNIQUE (fractions de page) et numéro de plan, lus dans le texte du PDF.
+    Les plans sans texte (vectorisés) gardent le cadre fixe et n'ont pas de numéro."""
+    box = (TECH_X0, TECH_Y0, TECH_X1, TECH_Y1)
+    plan_no = ""
+    try:
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            p = pdf.pages[0]
+            W, H = float(p.width), float(p.height)
+            words = p.extract_words()
+            m = [re.search(r"PL-[A-Z]{2}-\d+", w["text"]) for w in words]
+            m = [x.group(0) for x in m if x]
+            if m:
+                plan_no = Counter(m).most_common(1)[0][0]
+            t = [w for w in words if w["text"].upper().startswith("TECHNIQUE") and w["top"] > 0.5 * H and w["x0"] > 0.4 * W]
+            if t:
+                t = t[0]
+                cy = (t["top"] + t["bottom"]) / 2
+                vs = [e for e in p.vertical_edges if e["top"] <= cy <= e["bottom"] and e["height"] > 0.03 * H]
+                left = [e for e in vs if e["x0"] < t["x0"] and e["x0"] > t["x0"] - 0.1 * W]
+                right = [e for e in vs if e["x0"] > t["x1"] + 0.05 * W]
+                if left and right:
+                    le = max(left, key=lambda e: e["x0"])
+                    x0 = min(e["x0"] for e in left)
+                    x1 = min(e["x0"] for e in right)
+                    y0, y1 = le["top"], le["bottom"]
+                    if (x1 - x0) > 0.05 * W and (y1 - y0) > 0.03 * H:
+                        box = ((x0 - 5) / W, (y0 - 5) / H, min(1.0, (x1 + 5) / W), min(1.0, (y1 + 5) / H))
+    except Exception:
+        pass
+    return box + (plan_no,)
 
 
 # ---------- classification ----------
