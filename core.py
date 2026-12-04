@@ -215,13 +215,9 @@ def _bold(g, x, y, w, h):
     return a > 0 and (int((reg < 80).sum()) / a) > 0.6
 
 
-def _symbol_candidates(src, td, cx, cy, dpi):
-    """Repère les symboles (contours fermés à peu près carrés, 16 à 42 px) autour d'un point."""
-    x0, y0 = max(0, int(cx - SNAP_R)), max(0, int(cy - SNAP_R))
-    img = render(src, td, dpi, (x0, y0, 2 * SNAP_R, 2 * SNAP_R))
-    g = np.array(img.convert("L"))
-    rgb = np.array(img).astype(int)
-    street = np.all(np.abs(rgb - np.array(STREET_RGB)) <= STREET_TOL + 4, axis=2)
+def _candidates_in_region(g, street, x0, y0, centers):
+    """Repère les symboles dans une région (g = niveaux de gris, street = masque de chaussée, origine x0, y0).
+    Les contours sont analysés une seule fois pour toute la région; les cercles (Hough) autour de chaque point."""
 
     def on_street(x, y, w, h):
         """Un symbole de service est posé sur la chaussée (fond bleu-gris), pas sur un texte hors rue."""
@@ -242,53 +238,85 @@ def _symbol_candidates(src, td, cx, cy, dpi):
         if not on_street(x, y, w, h):
             continue
         out.append((x0 + x + w / 2.0, y0 + y + h / 2.0, max(w, h)))
-    # puisards (disques hachurés collés au trait de bordure): détection de cercles de ~28 px
-    # (fenêtre réduite de 130 px de rayon: la détection est plus fiable sur une petite zone)
-    wx0, wy0 = max(0, int(cx - x0) - 130), max(0, int(cy - y0) - 130)
-    sub = g[wy0:wy0 + 260, wx0:wx0 + 260]
-    gb = cv2.GaussianBlur(sub, (3, 3), 0)
-    hc = cv2.HoughCircles(gb, cv2.HOUGH_GRADIENT, dp=1, minDist=14, param1=100, param2=14,
-                          minRadius=11, maxRadius=17)
-    if hc is not None:
-        for a, b, rr in hc[0]:
-            ax, ay = x0 + wx0 + float(a), y0 + wy0 + float(b)
-            yy, xx = np.ogrid[:sub.shape[0], :sub.shape[1]]
-            ink = int((sub[((xx - a) ** 2 + (yy - b) ** 2) <= max(rr - 3.0, 2.0) ** 2] < 200).sum())
-            if ink < 20:          # un chiffre ou une lettre (« 0 ») n'a rien à l'intérieur
-                continue
-            if _bold(g, int(wx0 + a - rr), int(wy0 + b - rr), int(2 * rr), int(2 * rr)):
-                continue
-            if not on_street(int(wx0 + a - rr), int(wy0 + b - rr), int(2 * rr), int(2 * rr)):
-                continue
-            if all((ax - e[0]) ** 2 + (ay - e[1]) ** 2 > 12 ** 2 for e in out):
-                out.append((ax, ay, 28.0))
-    # bouches à clé collées à un texte ou à un trait (contour fusionné): petits cercles de ~19 px
-    hs = cv2.HoughCircles(gb, cv2.HOUGH_GRADIENT, dp=1, minDist=10, param1=100, param2=11,
-                          minRadius=7, maxRadius=11)
-    if hs is not None:
-        for a, b, rr in hs[0]:
-            ax, ay = x0 + wx0 + float(a), y0 + wy0 + float(b)
-            # un vrai symbole a un trait à l'intérieur (corde, croix); une lettre « 0 » ou « O » n'en a pas
-            yy, xx = np.ogrid[:sub.shape[0], :sub.shape[1]]
-            inner = ((xx - a) ** 2 + (yy - b) ** 2) <= max(rr - 3.0, 2.0) ** 2
-            ink = int((sub[inner] < 200).sum())
-            if not (22 <= ink <= 42):      # corde ou croix à l'intérieur, mais pas de lettre pleine
-                continue
-            # le contour doit être un anneau presque complet (les lettres ne le sont pas)
-            ring = 0
-            for k in range(24):
-                ang = 2 * np.pi * k / 24
-                px, py = int(round(a + rr * np.cos(ang))), int(round(b + rr * np.sin(ang)))
-                win = sub[max(py - 1, 0):py + 2, max(px - 1, 0):px + 2]
-                if win.size and win.min() < 200:
-                    ring += 1
-            if ring < 16:
-                continue
-            if not on_street(int(wx0 + a - rr), int(wy0 + b - rr), int(2 * rr), int(2 * rr)):
-                continue
-            if all((ax - e[0]) ** 2 + (ay - e[1]) ** 2 > 18 ** 2 for e in out):
-                out.append((ax, ay, 19.0))
+
+    for (cx, cy) in centers:
+        # fenêtre de 130 px de rayon autour du point: la détection de cercles y est plus fiable
+        wx0, wy0 = max(0, int(cx - x0) - 130), max(0, int(cy - y0) - 130)
+        sub = g[wy0:wy0 + 260, wx0:wx0 + 260]
+        if sub.shape[0] < 30 or sub.shape[1] < 30:
+            continue
+        gb = cv2.GaussianBlur(sub, (3, 3), 0)
+        yy, xx = np.ogrid[:sub.shape[0], :sub.shape[1]]
+        # puisards (disques hachurés collés au trait de bordure): cercles de ~28 px
+        hc = cv2.HoughCircles(gb, cv2.HOUGH_GRADIENT, dp=1, minDist=14, param1=100, param2=14,
+                              minRadius=11, maxRadius=17)
+        if hc is not None:
+            for a, b, rr in hc[0]:
+                ax, ay = x0 + wx0 + float(a), y0 + wy0 + float(b)
+                ink = int((sub[((xx - a) ** 2 + (yy - b) ** 2) <= max(rr - 3.0, 2.0) ** 2] < 200).sum())
+                if ink < 20:          # un chiffre ou une lettre (« 0 ») n'a rien à l'intérieur
+                    continue
+                if _bold(g, int(wx0 + a - rr), int(wy0 + b - rr), int(2 * rr), int(2 * rr)):
+                    continue
+                if not on_street(int(wx0 + a - rr), int(wy0 + b - rr), int(2 * rr), int(2 * rr)):
+                    continue
+                if all((ax - e[0]) ** 2 + (ay - e[1]) ** 2 > 12 ** 2 for e in out):
+                    out.append((ax, ay, 28.0))
+        # bouches à clé collées à un texte ou à un trait (contour fusionné): petits cercles de ~19 px
+        hs = cv2.HoughCircles(gb, cv2.HOUGH_GRADIENT, dp=1, minDist=10, param1=100, param2=11,
+                              minRadius=7, maxRadius=11)
+        if hs is not None:
+            for a, b, rr in hs[0]:
+                ax, ay = x0 + wx0 + float(a), y0 + wy0 + float(b)
+                inner = ((xx - a) ** 2 + (yy - b) ** 2) <= max(rr - 3.0, 2.0) ** 2
+                ink = int((sub[inner] < 200).sum())
+                if not (22 <= ink <= 42):      # corde ou croix à l'intérieur, mais pas de lettre pleine
+                    continue
+                ring = 0                       # le contour doit être un anneau presque complet
+                for k in range(24):
+                    ang = 2 * np.pi * k / 24
+                    px, py = int(round(a + rr * np.cos(ang))), int(round(b + rr * np.sin(ang)))
+                    win = sub[max(py - 1, 0):py + 2, max(px - 1, 0):px + 2]
+                    if win.size and win.min() < 200:
+                        ring += 1
+                if ring < 16:
+                    continue
+                if not on_street(int(wx0 + a - rr), int(wy0 + b - rr), int(2 * rr), int(2 * rr)):
+                    continue
+                if all((ax - e[0]) ** 2 + (ay - e[1]) ** 2 > 18 ** 2 for e in out):
+                    out.append((ax, ay, 19.0))
     return out
+
+
+def _symbol_candidates(src, td, cx, cy, dpi):
+    """Symboles autour d'un point (une seule région)."""
+    x0, y0 = max(0, int(cx - SNAP_R)), max(0, int(cy - SNAP_R))
+    img = render(src, td, dpi, (x0, y0, 2 * SNAP_R, 2 * SNAP_R))
+    g = np.array(img.convert("L"))
+    street = np.all(np.abs(np.array(img).astype(np.int16) - np.array(STREET_RGB)) <= STREET_TOL + 4, axis=2)
+    return _candidates_in_region(g, street, x0, y0, [(cx, cy)])
+
+
+REGION_MAX_AREA = 800_000    # surface maximale (px) d'une région rasterisée d'un coup
+
+
+def _regions(points):
+    """Regroupe les points voisins en régions rectangulaires (rayon SNAP_R de marge, surface bornée)."""
+    clusters = []
+    for p in sorted(points):
+        placed = False
+        for c in clusters:
+            nx0, nx1 = min(c["x0"], p[0] - SNAP_R), max(c["x1"], p[0] + SNAP_R)
+            ny0, ny1 = min(c["y0"], p[1] - SNAP_R), max(c["y1"], p[1] + SNAP_R)
+            if (nx1 - nx0) * (ny1 - ny0) <= REGION_MAX_AREA:
+                c.update(x0=nx0, x1=nx1, y0=ny0, y1=ny1)
+                c["pts"].append(p)
+                placed = True
+                break
+        if not placed:
+            clusters.append({"x0": p[0] - SNAP_R, "x1": p[0] + SNAP_R, "y0": p[1] - SNAP_R,
+                             "y1": p[1] + SNAP_R, "pts": [p]})
+    return clusters
 
 
 def _hungarian(cost):
@@ -384,8 +412,14 @@ def snap_rows(pdf_bytes, rows, dpi=DPI):
         with open(src, "wb") as f:
             f.write(pdf_bytes)
         cands = []
-        for r in rows:
-            for c in _symbol_candidates(src, td, r["x_px"], r["y_px"], dpi):
+        for reg in _regions([(r["x_px"], r["y_px"]) for r in rows]):
+            x0, y0 = max(0, int(reg["x0"])), max(0, int(reg["y0"]))
+            w, h = int(reg["x1"] - x0), int(reg["y1"] - y0)
+            img = render(src, td, dpi, (x0, y0, w, h))
+            g = np.array(img.convert("L"))
+            street = np.all(np.abs(np.array(img).astype(np.int16) - np.array(STREET_RGB)) <= STREET_TOL + 4, axis=2)
+            del img
+            for c in _candidates_in_region(g, street, x0, y0, reg["pts"]):
                 if all((c[0] - e[0]) ** 2 + (c[1] - e[1]) ** 2 > 12 ** 2 for e in cands):
                     cands.append(c)
     match = assign_symbols(rows, cands)
