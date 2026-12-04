@@ -34,7 +34,7 @@ def annotate(file: UploadFile = File(...), detections: str = Form(...),
 @app.post("/dtsi")
 def dtsi(file: UploadFile = File(...), x_api_key: str = Header(None)):
     check(x_api_key)
-    return core.dtsi_pages(file.file.read())
+    return core.dtsi_rows(file.file.read())
 
 
 @app.post("/xlsx")

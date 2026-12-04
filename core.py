@@ -559,3 +559,157 @@ def dtsi_pages(pdf_bytes, dpi=110, max_pages=8):
             img.load()
             out.append({"page": pno, "annex": annex, "mime": "image/jpeg", "image_b64": _b64_jpeg(img)})
     return {"pages": out, "n_pages": len(pages_txt) - 1}
+
+
+# ---------------------------------------------------------------------------
+# Lecture déterministe des tableaux d'annexes V1/V2 du DTSI-V (texte + traits du tableau)
+# ---------------------------------------------------------------------------
+def _dedupe(vals, tol=1.5):
+    out = []
+    for v in sorted(vals):
+        if not out or v - out[-1] > tol:
+            out.append(v)
+    return out
+
+
+def parse_annex_page(page):
+    """Extrait les lignes d'un tableau d'annexe (une par numéro de plan) à partir des mots et des traits du tableau."""
+    from bisect import bisect_right
+    words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
+    for w in words:
+        w["cx"] = (w["x0"] + w["x1"]) / 2
+        w["cy"] = (w["top"] + w["bottom"]) / 2
+    plans = sorted((w for w in words if re.fullmatch(r"PL-VO-\d+", w["text"])), key=lambda w: w["cy"])
+    if not plans:
+        return []
+    plan_x = sorted(w["cx"] for w in plans)[len(plans) // 2]
+    first_top = plans[0]["top"]
+    arr_words = [w for w in words if w["text"] == "ARR." and w["top"] < first_top]
+    if not arr_words:
+        return []
+    arr_top = min(w["top"] for w in arr_words)
+    hedges = page.horizontal_edges
+    vedges = page.vertical_edges
+    from collections import Counter
+    cand0 = [e for e in hedges if e["x0"] - 1 <= plan_x <= e["x1"] + 1 and (e["x1"] - e["x0"]) > 5 and e["top"] > arr_top + 3]
+    if not cand0:
+        return []
+    mode0 = Counter((round(e["x0"]), round(e["x1"])) for e in cand0).most_common(1)[0][0]
+    full0 = _dedupe([e["top"] for e in cand0 if e["x0"] <= mode0[0] + 1.5 and e["x1"] >= mode0[1] - 1.5])
+    below = [e for e in full0 if e <= plans[0]["cy"]]
+    if below:
+        head_bottom = max(below)
+    else:
+        any_edges = [e["top"] for e in cand0 if e["top"] <= plans[0]["cy"] - 2]
+        head_bottom = max(any_edges) if any_edges else arr_top + 12
+    head = [w for w in words if w["cy"] < head_bottom]
+
+    def hc(txt):
+        c = [w for w in head if w["text"] == txt]
+        return c[0]["cx"] if c else None
+
+    cols = {"arr": hc("ARR."), "rue": hc("Rue"), "de": hc("De"), "a": hc("\u00c0"), "plan": plan_x}
+    if any(v is None for v in cols.values()):
+        return []
+    right_heads = [w for w in head if w["cx"] > plan_x + 20]
+    gbr_x = hc("Limite")
+    if gbr_x is None:
+        gbr_x = hc("GBR")
+
+    def row_edges(x):
+        from collections import Counter
+        cand = [e for e in hedges if e["x0"] - 1 <= x <= e["x1"] + 1 and (e["x1"] - e["x0"]) > 5 and e["top"] > head_bottom - 1]
+        if not cand:
+            return []
+        mode = Counter((round(e["x0"]), round(e["x1"])) for e in cand).most_common(1)[0][0]
+        full = [e for e in cand if e["x0"] <= mode[0] + 1.5 and e["x1"] >= mode[1] - 1.5]
+        return _dedupe([e["top"] for e in full])
+
+    plan_edges = row_edges(plan_x)
+    arr_edges = row_edges(cols["arr"])
+
+    def interval(edges, y, default_lo, default_hi):
+        lo = max([e for e in edges if e <= y], default=None)
+        hi = min([e for e in edges if e > y], default=None)
+        return (default_lo if lo is None else lo), (default_hi if hi is None else hi)
+
+    rows = []
+    for p in plans:
+        lo, hi = interval(plan_edges, p["cy"], head_bottom + 1, p["bottom"] + 3)
+        xs = _dedupe([e["x0"] for e in vedges if e["top"] <= lo + 2 and e["bottom"] >= hi - 2], tol=8)
+        if len(xs) >= 3:
+            def col_of(x):
+                return bisect_right(xs, x)
+        else:
+            def col_of(x):
+                return min(cols, key=lambda k: abs(cols[k] - x))
+        idx = {k: col_of(v) for k, v in cols.items()}
+        band = [w for w in words if lo - 0.5 <= w["cy"] <= hi + 0.5 and w["bottom"] >= head_bottom]
+        txt = {"rue": [], "de": [], "a": []}
+        vtm = False
+        gbr = None
+        for w in sorted(band, key=lambda w: (round(w["top"]), w["x0"])):
+            t = w["text"]
+            if t == "OUI":
+                if right_heads:
+                    nearest = min(right_heads, key=lambda h: abs(h["cx"] - w["cx"]))
+                    if nearest["text"] == "VTM":
+                        vtm = True
+                continue
+            if gbr_x is not None and abs(w["cx"] - gbr_x) < 30:
+                m = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*%?", t)
+                if m:
+                    gbr = float(m.group(1).replace(",", "."))
+                    continue
+            c = col_of(w["cx"]) if len(xs) >= 3 else min(cols, key=lambda k: abs(cols[k] - w["cx"]))
+            for k in txt:
+                if (idx[k] == c) if len(xs) >= 3 else (k == c):
+                    txt[k].append(t)
+        alo, ahi = interval(arr_edges, p["cy"], lo, hi)
+        arr = " ".join(w["text"] for w in sorted(words, key=lambda w: (round(w["top"]), w["x0"]))
+                       if alo - 0.5 <= w["cy"] <= ahi + 0.5 and w["bottom"] >= head_bottom and col_of(w["cx"]) == idx["arr"]
+                       if len(xs) >= 3) if len(xs) >= 3 else ""
+        def _j(parts):
+            return re.sub(r"-\s+(?=\S)", "-", " ".join(parts))
+
+        rows.append({"plan": p["text"], "arr": arr, "rue": _j(txt["rue"]), "de": _j(txt["de"]),
+                     "a": _j(txt["a"]), "vtm": vtm, "limite_gbr": gbr})
+    last = ""
+    for r in rows:
+        if r["arr"]:
+            last = r["arr"]
+        elif last:
+            r["arr"] = last
+    nxt = ""
+    for r in reversed(rows):
+        if r["arr"]:
+            nxt = r["arr"]
+        elif nxt:
+            r["arr"] = nxt
+    return rows
+
+
+def dtsi_rows(pdf_bytes):
+    """Lit les annexes V1/V2 du DTSI-V sans IA : renvoie une ligne par numéro de plan, avec l'annexe d'origine."""
+    import pdfplumber
+    out = []
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "dtsi.pdf")
+        with open(src, "wb") as f:
+            f.write(pdf_bytes)
+        txt = subprocess.run(["pdftotext", src, "-"], capture_output=True, timeout=240).stdout.decode("utf-8", "ignore")
+        pages_txt = txt.split("\f")
+        current, found = None, []
+        for i, t in enumerate(pages_txt):
+            m = re.search(r"Annexe\s+V\s*(\d)", t)
+            if m:
+                current = "V" + m.group(1)
+            if current in ("V1", "V2") and re.search(r"PL-VO-\d+", t):
+                found.append((i + 1, current))
+        with pdfplumber.open(src) as pdf:
+            for pno, annex in found[:12]:
+                for r in parse_annex_page(pdf.pages[pno - 1]):
+                    r["annex"] = annex
+                    r["page"] = pno
+                    out.append(r)
+    return {"rows": out, "n_pages": len(pages_txt) - 1}
