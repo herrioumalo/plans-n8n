@@ -261,6 +261,27 @@ def _bold(g, x, y, w, h):
     return a > 0 and (int((reg < 80).sum()) / a) > 0.6
 
 
+def _glyph_like(sub, a, b, rr):
+    """Vrai si le petit cercle trouvé est en fait un caractère ovale (« 0 », « O ») : composante d'encre isolée,
+    nettement plus haute que large."""
+    ink = (sub < 200).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    seen = set()
+    for k in range(24):
+        ang = 2 * np.pi * k / 24
+        px, py = int(round(a + rr * np.cos(ang))), int(round(b + rr * np.sin(ang)))
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                yy, xx = py + dy, px + dx
+                if 0 <= yy < lab.shape[0] and 0 <= xx < lab.shape[1] and lab[yy, xx]:
+                    seen.add(int(lab[yy, xx]))
+    for c in seen:
+        x, y, w, h, area = (int(v) for v in st[c])
+        if max(w, h) <= 3 * rr and h > 0 and (w / h) < 0.8:
+            return True
+    return False
+
+
 def _candidates_in_region(g, street, x0, y0, centers):
     """Repère les symboles dans une région (g = niveaux de gris, street = masque de chaussée, origine x0, y0).
     Les contours sont analysés une seule fois pour toute la région; les cercles (Hough) autour de chaque point."""
@@ -327,6 +348,8 @@ def _candidates_in_region(g, street, x0, y0, centers):
                         ring += 1
                 if ring < 16:
                     continue
+                if _glyph_like(sub, a, b, rr):     # le « 0 » d'une étiquette (ovale isolé), pas un symbole
+                    continue
                 if not on_street(int(wx0 + a - rr), int(wy0 + b - rr), int(2 * rr), int(2 * rr)):
                     continue
                 if all((ax - e[0]) ** 2 + (ay - e[1]) ** 2 > 18 ** 2 for e in out):
@@ -334,12 +357,21 @@ def _candidates_in_region(g, street, x0, y0, centers):
     return out
 
 
+def _street_mask(img):
+    """Masque des pixels de chaussée (toutes les couleurs de remplissage connues)."""
+    a = np.array(img).astype(np.int16)
+    m = np.zeros(a.shape[:2], dtype=bool)
+    for rgb in STREET_COLORS:
+        m |= np.all(np.abs(a - np.array(rgb)) <= STREET_TOL + 4, axis=2)
+    return m
+
+
 def _symbol_candidates(src, td, cx, cy, dpi):
     """Symboles autour d'un point (une seule région)."""
     x0, y0 = max(0, int(cx - SNAP_R)), max(0, int(cy - SNAP_R))
     img = render(src, td, dpi, (x0, y0, 2 * SNAP_R, 2 * SNAP_R))
     g = np.array(img.convert("L"))
-    street = np.all(np.abs(np.array(img).astype(np.int16) - np.array(STREET_RGB)) <= STREET_TOL + 4, axis=2)
+    street = _street_mask(img)
     return _candidates_in_region(g, street, x0, y0, [(cx, cy)])
 
 
@@ -451,8 +483,93 @@ def assign_symbols(rows, cands):
     return out
 
 
+VEC_LABEL_MAX = 90    # distance maximale (px à 150 dpi) entre l'étiquette imprimée et son symbole vectoriel
+ID_RE = re.compile(r"^(P|R|CV|BV|BG|PR)\d{1,3}$")
+
+
+def _vector_snap(pdf_bytes, rows, dpi=DPI):
+    """Plans avec texte réel (gabarit 2025) : l'étiquette est lue dans le texte du PDF et le symbole est le petit
+    cercle vectoriel le plus proche. Renvoie l'ensemble des indices de lignes placées."""
+    import pdfplumber
+    k = dpi / 72.0
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        p = pdf.pages[0]
+        if len(p.chars) < 200:
+            return set()
+        words = [w for w in p.extract_words() if ID_RE.match(w["text"])]
+        circles = []
+        for c in p.curves:
+            w, h = c["width"], c["height"]
+            if 3 <= w <= 16 and abs(w - h) <= 0.15 * w:
+                cx, cy = (c["x0"] + c["x1"]) / 2 * k, (c["top"] + c["bottom"]) / 2 * k
+                if all((cx - e[0]) ** 2 + (cy - e[1]) ** 2 > 4 for e in circles):
+                    circles.append((cx, cy, w))
+    if not words or not circles:
+        return set()
+    labels = [(w["text"], (w["x0"] + w["x1"]) / 2 * k, w["bottom"] * k) for w in words]
+
+    # 1) chaque ligne lue par Gemini -> étiquette imprimée de même identifiant la plus proche
+    used_lab, row_lab = set(), {}
+    order = sorted(range(len(rows)), key=lambda i: rows[i].get("conf", 0), reverse=True)
+    for i in order:
+        r = rows[i]
+        rid = norm_id(r["id"])
+        ref = (r["lx"], r["ly"]) if r.get("lx") is not None else (r["x_px"], r["y_px"])
+        best, bd = None, 400.0
+        for j, (t, lx, ly) in enumerate(labels):
+            if j in used_lab or norm_id(t) != rid:
+                continue
+            d = ((lx - ref[0]) ** 2 + (ly - ref[1]) ** 2) ** 0.5
+            if d < bd:
+                best, bd = j, d
+        if best is not None:
+            used_lab.add(best)
+            row_lab[i] = labels[best]
+
+    # 2) étiquettes -> cercles (affectation un pour un, coût = distance, pénalité si la taille ne convient pas)
+    idx = list(row_lab)
+    if not idx:
+        return set()
+    size = max(len(idx), len(circles))
+    cost = [[BIG] * size for _ in range(size)]
+    for a, i in enumerate(idx):
+        t, lx, ly = row_lab[i]
+        small = rows[i]["type"].startswith(("BV", "BG"))
+        for b, (cx, cy, w) in enumerate(circles):
+            d = ((cx - lx) ** 2 + (cy - ly) ** 2) ** 0.5
+            if d > VEC_LABEL_MAX:
+                continue
+            pen = 40 if (small and w > 8.0) or (not small and w < 7.0) else 0
+            cost[a][b] = d + pen
+    res = _hungarian(cost)
+    placed = set()
+    for a, i in enumerate(idx):
+        b = res[a]
+        if 0 <= b < len(circles) and cost[a][b] < BIG:
+            rows[i]["x_px"], rows[i]["y_px"] = round(circles[b][0]), round(circles[b][1])
+            placed.add(i)
+    return placed
+
+
 def snap_rows(pdf_bytes, rows, dpi=DPI):
     """Accroche chaque position lue au symbole correspondant sur le plan."""
+    try:
+        done = _vector_snap(pdf_bytes, rows, dpi)
+    except Exception:
+        done = set()
+    if done:
+        rest = [i for i in range(len(rows)) if i not in done]
+        if not rest:
+            return rows
+        sub = _raster_snap(pdf_bytes, [rows[i] for i in rest], dpi)
+        for i, r in zip(rest, sub):
+            rows[i] = r
+        return rows
+    return _raster_snap(pdf_bytes, rows, dpi)
+
+
+def _raster_snap(pdf_bytes, rows, dpi=DPI):
+    """Accroche par analyse d'image (plans sans texte : symboles repérés sur le rendu)."""
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "plan.pdf")
         with open(src, "wb") as f:
@@ -463,7 +580,7 @@ def snap_rows(pdf_bytes, rows, dpi=DPI):
             w, h = int(reg["x1"] - x0), int(reg["y1"] - y0)
             img = render(src, td, dpi, (x0, y0, w, h))
             g = np.array(img.convert("L"))
-            street = np.all(np.abs(np.array(img).astype(np.int16) - np.array(STREET_RGB)) <= STREET_TOL + 4, axis=2)
+            street = _street_mask(img)
             del img
             for c in _candidates_in_region(g, street, x0, y0, reg["pts"]):
                 if all((c[0] - e[0]) ** 2 + (c[1] - e[1]) ** 2 > 12 ** 2 for e in cands):
