@@ -320,7 +320,7 @@ def build_pavage(wb, tpl, plans):
     for i, p in enumerate(plans):
         r = first + i
         for col, src_col in ((2, "B"), (3, "C"), (4, "D"), (5, "E")):
-            ws.cell(row=r, column=col, value=f"=PLANAGE!{src_col}{r}")
+            ws.cell(row=r, column=col, value=f'=IF(PLANAGE!{src_col}{r}="","",PLANAGE!{src_col}{r})')
         if p.get("vtm"):
             ws.cell(row=r, column=9, value="OUI")
         if p.get("gbr") not in (None, ""):
@@ -450,7 +450,7 @@ def build_ajustement(wb, tpl, plans):
     for i, p in enumerate(plans):
         r = first + i
         for col, src_col in ((2, "B"), (3, "C"), (4, "D"), (5, "E")):
-            ws.cell(row=r, column=col, value=f"=PLANAGE!{src_col}{r}")
+            ws.cell(row=r, column=col, value=f'=IF(PLANAGE!{src_col}{r}="","",PLANAGE!{src_col}{r})')
         acc = {}
         for t, nb in (p.get("counts") or {}).items():
             if t in AJ_MAP:
