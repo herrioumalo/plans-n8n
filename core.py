@@ -241,9 +241,9 @@ def dedupe(dets, dpi=DPI):
 
 
 # ---------- ajustement des cercles sur les vrais symboles ----------
-SNAP_R = 190          # rayon de recherche autour de la position lue (px à 150 dpi)
-SNAP_MAX = 120        # décalage maximal accepté entre la position lue et le symbole
-SNAP_FLAG = 120       # au-delà, la ligne est signalée dans VÉRIFIER
+SNAP_R = 110          # rayon de recherche autour de la position lue (px à 150 dpi)
+SNAP_MAX = 55        # décalage maximal accepté entre la position lue et le symbole
+SNAP_FLAG = 40       # au-delà, la ligne est signalée dans VÉRIFIER
 
 
 def _bold(g, x, y, w, h):
@@ -408,7 +408,7 @@ def _fits(r, c):
     return c[2] >= 24
 
 
-LABEL_MAX = 110       # distance maximale étiquette -> symbole
+LABEL_MAX = 75       # distance maximale étiquette -> symbole
 BIG = 1e6
 
 
@@ -425,14 +425,15 @@ def assign_symbols(rows, cands):
             dp = ((c[0] - r["x_px"]) ** 2 + (c[1] - r["y_px"]) ** 2) ** 0.5
             if not _fits(r, c):
                 continue
-            if r.get("lx") is not None:
+            # Toujours imposer une proximité avec la position cible fournie.
+            # L'ancienne condition pouvait déplacer une annotation de plus de 100 px
+            # vers un symbole voisin lorsque la coordonnée de l'étiquette était ambiguë.
+            if dp > SNAP_MAX:
+                continue
+            if r.get("lx") is not None and r.get("ly") is not None:
                 dl = ((c[0] - r["lx"]) ** 2 + (c[1] - r["ly"]) ** 2) ** 0.5
-                if dl > LABEL_MAX and dp > SNAP_MAX:
-                    continue
-                cost[i][j] = dl + 0.25 * dp
+                cost[i][j] = dp + 0.15 * min(dl, LABEL_MAX)
             else:
-                if dp > SNAP_MAX:
-                    continue
                 cost[i][j] = dp
     res = _hungarian(cost)
     out = {}
@@ -479,8 +480,12 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
     page = reader.pages[0]
     llx, lly = float(page.mediabox.left), float(page.mediabox.bottom)
     PW, PH = float(page.mediabox.width), float(page.mediabox.height)
-    k = 72.0 / dpi
-    D = diameter * k
+    # Dimensions réelles du raster. On évite 72/dpi comme transformée unique,
+    # car pdftoppm arrondit les dimensions et certains PDF ont une CropBox décalée.
+    raster_w = max(1, round(PW * dpi / 72.0))
+    raster_h = max(1, round(PH * dpi / 72.0))
+    sx, sy = PW / raster_w, PH / raster_h
+    D = diameter  # diamètre en points PDF, stable quel que soit le format de feuille
     s = max(0.65, min(1.35, PW / 3456.0))
 
     rows = []
@@ -510,7 +515,11 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
         cv.saveState()
         cv.setFillColorRGB(*COLORS[r["couleur"]])
         cv.setFillAlpha(0.5)
-        cv.circle(r["x_px"] * k, PH - r["y_px"] * k, D / 2, stroke=0, fill=1)
+        # Coordonnées image: origine en haut à gauche. Coordonnées PDF locales:
+        # origine en bas à gauche. sx/sy corrigent les arrondis du raster.
+        x_pdf = min(PW, max(0.0, float(r["x_px"]) * sx))
+        y_pdf = min(PH, max(0.0, PH - float(r["y_px"]) * sy))
+        cv.circle(x_pdf, y_pdf, D / 2, stroke=0, fill=1)
         cv.restoreState()
 
     # légende horizontale dans la marge haute de la feuille
