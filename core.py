@@ -13,12 +13,15 @@ Image.MAX_IMAGE_PIXELS = None
 DPI = 150
 TILE = 1600
 OVERLAP = 200
-STREET_RGB = (225, 237, 236)      # remplissage bleu-gris des chaussées
+STREET_COLORS = (
+    (225, 237, 236),  # ancien remplissage bleu-gris
+    (219, 219, 219),  # remplissage gris clair du plan Foucher
+)
 STREET_TOL = 6
 MIN_STREET_RATIO = 0.004          # une tuile est lue si >= 0,4 % de chaussée
 # Zone du plan (fraction de la page): exclut le cartouche à droite et la bande de symboles en bas
-ZONE_X1 = 2985 / 3456
-ZONE_Y1 = 2290 / 2592
+ZONE_X1 = 0.88
+ZONE_Y1 = 0.95
 DEDUPE_PX = 90                    # même id à moins de 90 px (150 dpi) = même service
 CONF_MIN = 0.80
 
@@ -56,6 +59,16 @@ def _b64_jpeg(img, quality=88):
     return base64.b64encode(buf.getvalue()).decode()
 
 
+def _street_mask(rgb, tolerance=STREET_TOL):
+    """Masque les chaussées, qu'elles soient bleu-gris ou gris clair."""
+    pixels = np.asarray(rgb, dtype=np.int16)
+    mask = np.zeros(pixels.shape[:2], dtype=bool)
+    for color in STREET_COLORS:
+        ref = np.asarray(color, dtype=np.int16)
+        mask |= np.all(np.abs(pixels - ref) <= tolerance, axis=2)
+    return mask
+
+
 def render(src, td, dpi, crop=None):
     """Rasterise la page 1 (ou seulement une région `crop` = x, y, largeur, hauteur en px) en image RGB.
     Les régions sont rasterisées séparément pour limiter la mémoire (instances gratuites de 512 Mo)."""
@@ -75,6 +88,7 @@ TILE_W, TILE_H = 2400, 1600       # taille max d'une tuile (px à 150 dpi)
 BAND_PAD = 120                    # marge ajoutée autour de chaque zone de rue
 DET_DPI = 25                      # résolution (faible) utilisée pour repérer les zones de rue
 MIN_BAND_AREA = 96000             # surface minimale d'une zone de rue (px² à 150 dpi)
+NEUTRAL_MIN, NEUTRAL_MAX = 195, 247 # gris clair admis pour les plans N&B
 
 
 def _spans(a0, a1, size):
@@ -85,7 +99,7 @@ def _spans(a0, a1, size):
 
 
 def make_tiles(pdf_bytes):
-    """Détecte les zones de rue (remplissage bleu-gris) et les découpe en tuiles qui se chevauchent."""
+    """Détecte les chaussées colorées ou grises et crée des tuiles à mémoire bornée."""
     reader = PdfReader(io.BytesIO(pdf_bytes))
     box = reader.pages[0].mediabox
     w_pt, h_pt = float(box.width), float(box.height)
@@ -98,12 +112,17 @@ def make_tiles(pdf_bytes):
         with open(src, "wb") as f:
             f.write(pdf_bytes)
 
-        # 1) repérage des zones de rue sur une image basse résolution
         det = render(src, td, DET_DPI)
         xl, yl = int(det.width * ZONE_X1), int(det.height * ZONE_Y1)
-        ref = np.array(STREET_RGB, dtype=np.int16)
-        arr = np.asarray(det.crop((0, 0, xl, yl)), dtype=np.int16)
-        mask = ((np.abs(arr - ref) <= STREET_TOL).all(axis=2)).astype(np.uint8)
+        arr = np.asarray(det.crop((0, 0, xl, yl)))
+        mask_color = _street_mask(arr).astype(np.uint8)
+        spread = arr.max(axis=2).astype(np.int16) - arr.min(axis=2).astype(np.int16)
+        level = arr.mean(axis=2)
+        mask_neutral = ((spread <= 8) & (level >= NEUTRAL_MIN) &
+                        (level <= NEUTRAL_MAX)).astype(np.uint8)
+        mask_neutral = cv2.morphologyEx(mask_neutral, cv2.MORPH_OPEN,
+                                        np.ones((3, 3), np.uint8))
+        mask = cv2.bitwise_or(mask_color, mask_neutral)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
         n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         bands = []
@@ -111,27 +130,44 @@ def make_tiles(pdf_bytes):
             x, y, w, h, area = (int(v) for v in stats[i])
             if area * sc * sc < MIN_BAND_AREA:
                 continue
-            bands.append((max(0, int(x * sc) - BAND_PAD), max(0, int(y * sc) - BAND_PAD),
-                          min(x_lim, int((x + w) * sc) + BAND_PAD), min(y_lim, int((y + h) * sc) + BAND_PAD)))
+            bands.append((max(0, int(x * sc) - BAND_PAD),
+                          max(0, int(y * sc) - BAND_PAD),
+                          min(x_lim, int((x + w) * sc) + BAND_PAD),
+                          min(y_lim, int((y + h) * sc) + BAND_PAD)))
         bands.sort(key=lambda b: (b[1], b[0]))
+        detected_bands = len(bands)
+        if not bands:
+            bands = [(0, 0, x_lim, y_lim)]
 
-        # 2) chaque zone est rasterisée à 150 dpi puis découpée en tuiles qui se chevauchent
         tiles = []
         for bi, (bx0, by0, bx1, by1) in enumerate(bands):
-            strip = render(src, td, DPI, (bx0, by0, bx1 - bx0, by1 - by0))
             k = 0
             for ya, yb in _spans(by0, by1, TILE_H):
                 for xa, xb in _spans(bx0, bx1, TILE_W):
-                    t = strip.crop((xa - bx0, ya - by0, xb - bx0, yb - by0))
-                    tiles.append({"name": f"t_b{bi}_{k}", "x0": xa, "y0": ya, "w": t.width, "h": t.height,
-                                  "mime": "image/jpeg", "image_b64": _b64_jpeg(t)})
+                    # Rasterisation directe de chaque tuile: évite une grande bande RGB.
+                    t = render(src, td, DPI, (xa, ya, xb - xa, yb - ya))
+                    if detected_bands == 0:
+                        keep = True
+                    else:
+                        tile_arr = np.asarray(t)
+                        known = _street_mask(tile_arr, tolerance=STREET_TOL + 5)
+                        tile_spread = tile_arr.max(axis=2) - tile_arr.min(axis=2)
+                        tile_level = tile_arr.mean(axis=2)
+                        neutral = ((tile_spread <= 10) & (tile_level >= NEUTRAL_MIN) &
+                                   (tile_level <= NEUTRAL_MAX))
+                        keep = float((known | neutral).mean()) >= MIN_STREET_RATIO
+                    if keep:
+                        tiles.append({"name": f"t_b{bi}_{k}", "x0": xa, "y0": ya,
+                                      "w": t.width, "h": t.height, "mime": "image/jpeg",
+                                      "image_b64": _b64_jpeg(t)})
+                    del t
                     k += 1
-            del strip
 
         cx, cy = int(W * 0.86), int(H * 0.82)
         cart = render(src, td, DPI, (cx, cy, W - cx, int(H * 0.955) - cy))
     return {"page": {"w_pt": w_pt, "h_pt": h_pt, "dpi": DPI, "w_px": W, "h_px": H},
-            "bands": len(bands), "tiles": tiles,
+            "bands": detected_bands, "fallback_full_zone": detected_bands == 0,
+            "tiles": tiles,
             "cartouche": {"mime": "image/jpeg", "image_b64": _b64_jpeg(cart)}}
 
 
@@ -152,6 +188,8 @@ def prefix_of(i):
 
 def classify(ident, code):
     p, c = prefix_of(ident), norm_code(code)
+    if c == "CONT":                      # « / CONT » sans préfixe lisible : service à contourner quand même
+        return (f"{p}_CONT" if p else "CONT"), "orange"
     if not p or not c:
         return "INCONNU", "violet"
     if c in DIVERS:
@@ -175,7 +213,7 @@ def dedupe(dets, dpi=DPI):
         d["conf"] = float(d.get("conf", 0.9))
         d["notes"] = [d["note"]] if d.get("note") else []
         for g in groups:
-            if g["id"] == d["id"] and d["id"] and ((g["x_px"] - d["x_px"]) ** 2 + (g["y_px"] - d["y_px"]) ** 2) ** 0.5 < thr:
+            if g["id"] == d["id"] and (d["id"] or (d["code"] == "CONT" and g["code"] == "CONT")) and ((g["x_px"] - d["x_px"]) ** 2 + (g["y_px"] - d["y_px"]) ** 2) ** 0.5 < thr:
                 n = g["_n"]
                 g["x_px"] = (g["x_px"] * n + d["x_px"]) / (n + 1)
                 g["y_px"] = (g["y_px"] * n + d["y_px"]) / (n + 1)
@@ -293,7 +331,7 @@ def _symbol_candidates(src, td, cx, cy, dpi):
     x0, y0 = max(0, int(cx - SNAP_R)), max(0, int(cy - SNAP_R))
     img = render(src, td, dpi, (x0, y0, 2 * SNAP_R, 2 * SNAP_R))
     g = np.array(img.convert("L"))
-    street = np.all(np.abs(np.array(img).astype(np.int16) - np.array(STREET_RGB)) <= STREET_TOL + 4, axis=2)
+    street = _street_mask(np.asarray(img), tolerance=STREET_TOL + 4)
     return _candidates_in_region(g, street, x0, y0, [(cx, cy)])
 
 
@@ -417,7 +455,7 @@ def snap_rows(pdf_bytes, rows, dpi=DPI):
             w, h = int(reg["x1"] - x0), int(reg["y1"] - y0)
             img = render(src, td, dpi, (x0, y0, w, h))
             g = np.array(img.convert("L"))
-            street = np.all(np.abs(np.array(img).astype(np.int16) - np.array(STREET_RGB)) <= STREET_TOL + 4, axis=2)
+            street = _street_mask(np.asarray(img), tolerance=STREET_TOL + 4)
             del img
             for c in _candidates_in_region(g, street, x0, y0, reg["pts"]):
                 if all((c[0] - e[0]) ** 2 + (c[1] - e[1]) ** 2 > 12 ** 2 for e in cands):
@@ -441,9 +479,9 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
     page = reader.pages[0]
     llx, lly = float(page.mediabox.left), float(page.mediabox.bottom)
     PW, PH = float(page.mediabox.width), float(page.mediabox.height)
-    s = PW / 3456.0
-    D = diameter * s
     k = 72.0 / dpi
+    D = diameter * k
+    s = max(0.65, min(1.35, PW / 3456.0))
 
     rows = []
     for g in dedupe(detections, dpi):
@@ -480,8 +518,19 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
     cv.setFillColorRGB(0, 0, 0)
     cv.setFont("Helvetica-Bold", 22 * s)
     cv.drawString(x0, PH - 38 * s, "LÉGENDE DES ANNOTATIONS (cercles à 50 % de transparence)")
+    def _n_for(lab):
+        if lab == "Autre":
+            return sum(1 for r in rows if r["couleur"] == "violet")
+        if lab == "Divers":
+            return sum(1 for r in rows if r["couleur"] == "marron")
+        if lab == "X_CONT":
+            return sum(1 for r in rows if r["type"] == "CONT" or r["type"].endswith("_CONT"))
+        wanted = [t.strip() for t in lab.split("/")]
+        return sum(1 for r in rows if r["type"] in wanted)
+
     for i, (lab, col, desc) in enumerate(LEGEND):
         x, y = x0 + i * step, PH - 92 * s
+        lab = f"{lab} : {_n_for(lab)}"
         cv.saveState()
         cv.setFillColorRGB(*COLORS[col])
         cv.setFillAlpha(0.5)
@@ -504,10 +553,10 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
     buf.seek(0)
 
     out = io.BytesIO()
-    w = PdfWriter()
-    wpage = w.add_page(page)  # la page doit appartenir à un writer (pypdf >= 7)
+    writer = PdfWriter()
+    wpage = writer.add_page(page)  # la page doit appartenir à un writer (pypdf >= 7)
     wpage.merge_page(PdfReader(buf).pages[0])
-    w.write(out)
+    writer.write(out)
 
     counts = Counter(r["type"] for r in rows)
     return {"pdf_b64": base64.b64encode(out.getvalue()).decode(),
