@@ -71,6 +71,8 @@ def render(src, td, dpi, crop=None):
     return img.convert("RGB")
 
 
+# encadré « Technique(s) » (fractions de la page)
+TECH_X0, TECH_X1, TECH_Y0, TECH_Y1 = 0.60, 0.865, 0.68, 0.895
 TILE_W, TILE_H = 2400, 1600       # taille max d'une tuile (px à 150 dpi)
 BAND_PAD = 120                    # marge ajoutée autour de chaque zone de rue
 DET_DPI = 25                      # résolution (faible) utilisée pour repérer les zones de rue
@@ -130,9 +132,12 @@ def make_tiles(pdf_bytes):
 
         cx, cy = int(W * 0.86), int(H * 0.82)
         cart = render(src, td, DPI, (cx, cy, W - cx, int(H * 0.955) - cy))
+        tx0, ty0 = int(W * TECH_X0), int(H * TECH_Y0)
+        tech = render(src, td, DPI, (tx0, ty0, int(W * TECH_X1) - tx0, int(H * TECH_Y1) - ty0))
     return {"page": {"w_pt": w_pt, "h_pt": h_pt, "dpi": DPI, "w_px": W, "h_px": H},
             "bands": len(bands), "tiles": tiles,
-            "cartouche": {"mime": "image/jpeg", "image_b64": _b64_jpeg(cart)}}
+            "cartouche": {"mime": "image/jpeg", "image_b64": _b64_jpeg(cart)},
+            "technique": {"mime": "image/jpeg", "image_b64": _b64_jpeg(tech, 85)}}
 
 
 # ---------- classification ----------
@@ -152,6 +157,8 @@ def prefix_of(i):
 
 def classify(ident, code):
     p, c = prefix_of(ident), norm_code(code)
+    if c == "CONT":                      # « / CONT » sans préfixe lisible : service à contourner quand même
+        return (f"{p}_CONT" if p else "CONT"), "orange"
     if not p or not c:
         return "INCONNU", "violet"
     if c in DIVERS:
@@ -175,7 +182,7 @@ def dedupe(dets, dpi=DPI):
         d["conf"] = float(d.get("conf", 0.9))
         d["notes"] = [d["note"]] if d.get("note") else []
         for g in groups:
-            if g["id"] == d["id"] and d["id"] and ((g["x_px"] - d["x_px"]) ** 2 + (g["y_px"] - d["y_px"]) ** 2) ** 0.5 < thr:
+            if g["id"] == d["id"] and (d["id"] or (d["code"] == "CONT" and g["code"] == "CONT")) and ((g["x_px"] - d["x_px"]) ** 2 + (g["y_px"] - d["y_px"]) ** 2) ** 0.5 < thr:
                 n = g["_n"]
                 g["x_px"] = (g["x_px"] * n + d["x_px"]) / (n + 1)
                 g["y_px"] = (g["y_px"] * n + d["y_px"]) / (n + 1)
@@ -480,8 +487,19 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
     cv.setFillColorRGB(0, 0, 0)
     cv.setFont("Helvetica-Bold", 22 * s)
     cv.drawString(x0, PH - 38 * s, "LÉGENDE DES ANNOTATIONS (cercles à 50 % de transparence)")
+    def _n_for(lab):
+        if lab == "Autre":
+            return sum(1 for r in rows if r["couleur"] == "violet")
+        if lab == "Divers":
+            return sum(1 for r in rows if r["couleur"] == "marron")
+        if lab == "X_CONT":
+            return sum(1 for r in rows if r["type"] == "CONT" or r["type"].endswith("_CONT"))
+        wanted = [t.strip() for t in lab.split("/")]
+        return sum(1 for r in rows if r["type"] in wanted)
+
     for i, (lab, col, desc) in enumerate(LEGEND):
         x, y = x0 + i * step, PH - 92 * s
+        lab = f"{lab} : {_n_for(lab)}"
         cv.saveState()
         cv.setFillColorRGB(*COLORS[col])
         cv.setFillAlpha(0.5)
@@ -513,3 +531,34 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
     return {"pdf_b64": base64.b64encode(out.getvalue()).decode(),
             "counts": dict(counts), "rows": rows,
             "verify": [r for r in rows if r["raisons"]]}
+
+
+# ---------- annexes du DTSI-V ----------
+def dtsi_pages(pdf_bytes, dpi=110, max_pages=8):
+    """Repère les pages des tableaux d'annexes (V1 = PCPR, V2 = PCPR+) et les rend en images pour la lecture."""
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    current, found = None, []
+    for i, pg in enumerate(reader.pages):
+        try:
+            t = pg.extract_text() or ""
+        except Exception:
+            t = ""
+        m = re.search(r"Annexe\s+V\s*(\d)", t)
+        if m:
+            current = "V" + m.group(1)
+        if current in ("V1", "V2") and re.search(r"PL-VO-\d+", t):
+            found.append((i + 1, current))
+    found = found[:max_pages]
+    out = []
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "dtsi.pdf")
+        with open(src, "wb") as f:
+            f.write(pdf_bytes)
+        for pno, annex in found:
+            base = os.path.join(td, f"p{pno}")
+            subprocess.run(["pdftoppm", "-r", str(dpi), "-png", "-singlefile", "-f", str(pno), "-l", str(pno),
+                            src, base], check=True, timeout=120)
+            img = Image.open(base + ".png")
+            img.load()
+            out.append({"page": pno, "annex": annex, "mime": "image/jpeg", "image_b64": _b64_jpeg(img)})
+    return {"pages": out, "n_pages": len(reader.pages)}

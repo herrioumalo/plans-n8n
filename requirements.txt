@@ -1,9 +1,9 @@
 fastapi
-uvicorn[standard]
+uvicorn
 python-multipart
-PyMuPDF>=1.24,<2
-opencv-python-headless>=4.8,<5
-numpy>=1.24,<3
-Pillow>=10,<12
-pypdf>=4,<7
-reportlab>=4,<5
+pillow
+numpy
+pypdf>=6,<7
+reportlab
+opencv-python-headless
+openpyxl
