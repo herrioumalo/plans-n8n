@@ -536,24 +536,21 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
 # ---------- annexes du DTSI-V ----------
 def dtsi_pages(pdf_bytes, dpi=110, max_pages=8):
     """Repère les pages des tableaux d'annexes (V1 = PCPR, V2 = PCPR+) et les rend en images pour la lecture."""
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    current, found = None, []
-    for i, pg in enumerate(reader.pages):
-        try:
-            t = pg.extract_text() or ""
-        except Exception:
-            t = ""
-        m = re.search(r"Annexe\s+V\s*(\d)", t)
-        if m:
-            current = "V" + m.group(1)
-        if current in ("V1", "V2") and re.search(r"PL-VO-\d+", t):
-            found.append((i + 1, current))
-    found = found[:max_pages]
     out = []
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "dtsi.pdf")
         with open(src, "wb") as f:
             f.write(pdf_bytes)
+        txt = subprocess.run(["pdftotext", src, "-"], capture_output=True, timeout=240).stdout.decode("utf-8", "ignore")
+        pages_txt = txt.split("\f")
+        current, found = None, []
+        for i, t in enumerate(pages_txt):
+            m = re.search(r"Annexe\s+V\s*(\d)", t)
+            if m:
+                current = "V" + m.group(1)
+            if current in ("V1", "V2") and re.search(r"PL-VO-\d+", t):
+                found.append((i + 1, current))
+        found = found[:max_pages]
         for pno, annex in found:
             base = os.path.join(td, f"p{pno}")
             subprocess.run(["pdftoppm", "-r", str(dpi), "-png", "-singlefile", "-f", str(pno), "-l", str(pno),
@@ -561,4 +558,4 @@ def dtsi_pages(pdf_bytes, dpi=110, max_pages=8):
             img = Image.open(base + ".png")
             img.load()
             out.append({"page": pno, "annex": annex, "mime": "image/jpeg", "image_b64": _b64_jpeg(img)})
-    return {"pages": out, "n_pages": len(reader.pages)}
+    return {"pages": out, "n_pages": len(pages_txt) - 1}
