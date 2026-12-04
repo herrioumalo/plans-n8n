@@ -9,7 +9,8 @@ import os
 from copy import copy
 
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Alignment, Border, Font, Side
+from openpyxl.formatting.rule import FormulaRule
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import column_index_from_string as CI
 from openpyxl.utils import get_column_letter as L
 
@@ -157,7 +158,52 @@ def _ratio(num, den):
 
 
 # ----------------------------------------------------------------- PLANAGE
-def build_planage(wb, tpl, plans):
+PAIR_FILLS = {"PCPR": "FFDDEBF7", "PRCPR": "FFFCE4D6", "Pont": "FFE2EFDA"}
+EXTRA_FILLS = ["FFFFF2CC", "FFE4DFEC", "FFF8CBAD", "FFD9E1F2", "FFEDEDED"]
+PROG_ORDER = ["PCPR", "PCPR+", "PRCPR", "PRCPR+"]
+
+
+def _prog(p):
+    """Programme de travaux d'un plan (DTSI-V : type d'intervention ou annexe) ; PCPR par défaut."""
+    return p.get("programme") or "PCPR"
+
+
+def _prog_list(plans, declared):
+    names = [n for n in (declared or []) if n]
+    for p in plans:
+        if _prog(p) not in names:
+            names.append(_prog(p))
+    if not names:
+        names = ["PCPR"]
+    return sorted(names, key=lambda n: (PROG_ORDER.index(n) if n in PROG_ORDER else 99, n))
+
+
+def _comparison_layout(plans, first, progs, styles):
+    """Lignes du tableau de comparaison : une paire (plan, Bordereau) par programme, puis Pont.
+    styles = (ligne plan PCPR, ligne Bordereau PCPR, ligne plan PRCPR, ligne Bordereau PRCPR, Pont plan, Pont Bordereau)."""
+    layout = []
+    for pr in progs:
+        sp, sb = (styles[2], styles[3]) if pr.startswith("PRCPR") else (styles[0], styles[1])
+        layout.append((f"{pr} plan", sp, [first + i for i, p in enumerate(plans) if _prog(p) == pr]))
+        layout.append((f"{pr} Bordereau", sb, None))
+    layout += [("Pont plan", styles[4], None), ("Pont Bordereau", styles[5], None)]
+    return layout
+
+
+def _fill_pairs(ws, rows_at, c_from, c_to):
+    """Colore chaque paire (plan + bordereau) d'une couleur distincte, de l'étiquette (col. F) à la dernière colonne de données."""
+    extra = iter(EXTRA_FILLS * 3)
+    names = [lab[:-len(" plan")] for lab in rows_at if lab.endswith(" plan")]
+    for name in names:
+        color = PAIR_FILLS.get(name) or next(extra)
+        fill = PatternFill("solid", start_color=color, end_color=color)
+        for label in (name + " plan", name + " Bordereau"):
+            r = rows_at[label]
+            for c in range(c_from, c_to + 1):
+                ws.cell(row=r, column=c).fill = fill
+
+
+def build_planage(wb, tpl, plans, progs):
     src = tpl["PLANAGE"]
     ws = wb.create_sheet("PLANAGE")
     st = Stamper(src, ws)
@@ -215,10 +261,7 @@ def build_planage(wb, tpl, plans):
 
     # blocs de bas de feuille
     r0 = last + 3
-    v1 = [first + i for i, p in enumerate(plans) if p.get("annex") != "V2"]
-    v2 = [first + i for i, p in enumerate(plans) if p.get("annex") == "V2"]
-    layout = [("PCPR plan", 32, v1), ("PCPR Bordereau", 33, None), ("PRCPR plan", 35, v2),
-              ("PRCPR Bordereau", 36, None), ("Pont plan", 38, None), ("Pont Bordereau", 39, None)]
+    layout = _comparison_layout(plans, first, progs, (32, 33, 35, 36, 38, 39))
     rows_at = {}
     for k, (label, srow, sel) in enumerate(layout):
         r = r0 + k
@@ -227,13 +270,14 @@ def build_planage(wb, tpl, plans):
         for dc, sl in enumerate(colmap, start=1):
             st.style(dc, r, sl, srow)
         ws.cell(row=r, column=6, value=label)
-        if sel is not None and label in ("PCPR plan", "PRCPR plan"):
+        if sel is not None:
             for gi in range(len(groups)):
                 c0 = g0 + 6 * gi
                 for k2 in range(5):
                     col = L(c0 + k2)
                     ws[f"{col}{r}"] = _sum(col, sel)
                 ws[f"{L(c0 + 5)}{r}"] = _ratio(f"{L(c0)}{r}", f"{L(c0 + 4)}{r}")
+    _fill_pairs(ws, rows_at, 6, tail0 - 1)
     rt = r0 + len(layout)
     st.row_h(rt, 41)
     for dc, sl in enumerate(colmap, start=1):
@@ -243,7 +287,7 @@ def build_planage(wb, tpl, plans):
         c0 = g0 + 6 * gi
         for k2 in range(5):
             col = L(c0 + k2)
-            ws[f"{col}{rt}"] = f"={col}{rows_at['PCPR plan']}+{col}{rows_at['PRCPR plan']}+{col}{rows_at['Pont plan']}"
+            ws[f"{col}{rt}"] = "=" + "+".join(f"{col}{rows_at[n + ' plan']}" for n in progs + ["Pont"])
         ws[f"{L(c0 + 5)}{rt}"] = _ratio(f"{L(c0)}{rt}", f"{L(c0 + 4)}{rt}")
     rb = rt + 1
     st.row_h(rb, 42)
@@ -254,8 +298,7 @@ def build_planage(wb, tpl, plans):
         c0 = g0 + 6 * gi
         for k2 in range(6):
             col = L(c0 + k2)
-            ws[f"{col}{rb}"] = (f"={col}{rows_at['PCPR Bordereau']}+{col}{rows_at['PRCPR Bordereau']}"
-                                f"+{col}{rows_at['Pont Bordereau']}")
+            ws[f"{col}{rb}"] = "=" + "+".join(f"{col}{rows_at[n + ' Bordereau']}" for n in progs + ["Pont"])
     rp = rb + 3
     for k, (lab, unit_row, num_off, unit) in enumerate([("Production :", 45, 0, "m2 / Hr"), ("", 46, 1, "tm / Hr")]):
         r = rp + k
@@ -271,18 +314,19 @@ def build_planage(wb, tpl, plans):
     for dc, sl in enumerate(colmap, start=1):
         st.col_dims(dc, sl)
     ws.freeze_panes = src.freeze_panes
-    return {"first": first, "last": last, "tail0": tail0, "ncols": ncols, "v1": v1, "v2": v2}
+    return {"first": first, "last": last, "tail0": tail0, "ncols": ncols}
 
 
 # ----------------------------------------------------------------- PAVAGE
-def build_pavage(wb, tpl, plans):
+def build_pavage(wb, tpl, plans, progs):
     src = tpl["PAVAGE"]
     ws = wb.create_sheet("PAVAGE")
     st = Stamper(src, ws)
     _sheet_view(src, ws)
 
+    # tri : correction, puis base, puis surface ; dans chaque catégorie, épaisseur croissante (puis type d'enrobé)
     keys = sorted({(ROLE_ORDER.get(l_["role"], 3), l_["role"], l_["mix"], l_["mm"])
-                   for p in plans for l_ in p.get("layers", [])})
+                   for p in plans for l_ in p.get("layers", [])}, key=lambda k: (k[0], k[3], k[2]))
     n = len(plans)
     fixed = _range_letters("A", "K")
     block = _range_letters("R", "W")
@@ -347,10 +391,7 @@ def build_pavage(wb, tpl, plans):
             ws[f"{col}{rs}"] = f"=SUM({col}{first}:{col}{last})"
 
     r0 = rs + 1
-    v1 = [first + i for i, p in enumerate(plans) if p.get("annex") != "V2"]
-    v2 = [first + i for i, p in enumerate(plans) if p.get("annex") == "V2"]
-    layout = [("PCPR plan", 33, v1), ("PCPR Bordereau", 34, None), ("PRCPR plan", 36, v2),
-              ("PRCPR Bordereau", 37, None), ("Pont plan", 39, None), ("Pont Bordereau", 40, None)]
+    layout = _comparison_layout(plans, first, progs, (33, 34, 36, 37, 39, 40))
     rows_at = {}
     for k, (label, srow, sel) in enumerate(layout):
         r = r0 + k
@@ -359,13 +400,14 @@ def build_pavage(wb, tpl, plans):
         for dc, sl in enumerate(colmap, start=1):
             st.style(dc, r, sl, srow)
         ws.cell(row=r, column=6, value=label)
-        if sel is not None and label in ("PCPR plan", "PRCPR plan"):
+        if sel is not None:
             for gi in range(len(keys)):
                 c0 = g0 + 6 * gi
                 for k2 in range(5):
                     col = L(c0 + k2)
                     ws[f"{col}{r}"] = _sum(col, sel)
                 ws[f"{L(c0 + 5)}{r}"] = _ratio(f"{L(c0 + 1)}{r}", f"{L(c0 + 4)}{r}")
+    _fill_pairs(ws, rows_at, 6, t0 - 1)
     rt = r0 + len(layout) + 1
     st.row_h(rt, 43)
     for dc, sl in enumerate(colmap, start=1):
@@ -380,9 +422,8 @@ def build_pavage(wb, tpl, plans):
         c0 = g0 + 6 * gi
         for k2 in range(5):
             col = L(c0 + k2)
-            ws[f"{col}{rt}"] = f"={col}{rows_at['PCPR plan']}+{col}{rows_at['PRCPR plan']}+{col}{rows_at['Pont plan']}"
-            ws[f"{col}{rb}"] = (f"={col}{rows_at['PCPR Bordereau']}+{col}{rows_at['PRCPR Bordereau']}"
-                                f"+{col}{rows_at['Pont Bordereau']}")
+            ws[f"{col}{rt}"] = "=" + "+".join(f"{col}{rows_at[n + ' plan']}" for n in progs + ["Pont"])
+            ws[f"{col}{rb}"] = "=" + "+".join(f"{col}{rows_at[n + ' Bordereau']}" for n in progs + ["Pont"])
         ws[f"{L(c0 + 5)}{rt}"] = _ratio(f"{L(c0 + 1)}{rt}", f"{L(c0 + 4)}{rt}")
     rp = rb + 2
     for k, (lab, unit_row, num_off, unit) in enumerate([("Production :", 47, 0, "m2 / Hr"), ("", 48, 1, "tm / Hr")]):
@@ -403,7 +444,7 @@ def build_pavage(wb, tpl, plans):
 
 
 # ----------------------------------------------------------------- AJUSTEMENT
-def build_ajustement(wb, tpl, plans):
+def build_ajustement(wb, tpl, plans, progs):
     src = tpl["AJUSTEMENT"]
     ws = wb.create_sheet("AJUSTEMENT")
     st = Stamper(src, ws)
@@ -475,20 +516,19 @@ def build_ajustement(wb, tpl, plans):
     for dc in count_cols:
         col = L(dc)
         ws[f"{col}{rt}"] = f"=SUM({col}{first}:{col}{last})"
-    v2 = [first + i for i, p in enumerate(plans) if p.get("annex") == "V2"]
+    # une ligne de sous-total par programme de travaux (PCPR, PCPR+, PRCPR...)
     rr = rt + 3
-    for k, (lab, srow) in enumerate((("PRCPR", 37), ("PCPR", 38))):
+    for k, pr in enumerate(progs):
         r = rr + k
+        srow = 38 if pr == "PCPR" else 37
         st.row_h(r, srow)
         for dc, sl in enumerate(colmap, start=1):
             st.style(dc, r, sl, srow)
-        ws.cell(row=r, column=7, value=lab)
+        ws.cell(row=r, column=7, value=pr)
+        sel = [first + i for i, p in enumerate(plans) if _prog(p) == pr]
         for dc in [col_of_src[x] for x in _range_letters("I", "AC")] + list(range(c_cont0, c_cont1 + 1)):
             col = L(dc)
-            if k == 0:
-                ws[f"{col}{r}"] = _sum(col, v2)
-            else:
-                ws[f"{col}{r}"] = f"={col}{rt}-{col}{rr}"
+            ws[f"{col}{r}"] = _sum(col, sel)
 
     for dc, sl in enumerate(colmap, start=1):
         st.col_dims(dc, sl)
@@ -575,14 +615,16 @@ def build_signalisation(wb, tpl, plans, pl_first, pv_first):
 
 
 # ----------------------------------------------------------------- VÉRIFIER
-VERIF_HEAD = ["Numéro de plan", "Rue", "Fichier", "Page", "Étiquette lue", "Type supposé", "Couleur appliquée",
-              "Confiance", "Raison du doute", "Position x (px, 150 dpi)", "Position y (px, 150 dpi)"]
+VERIF_HEAD = ["État", "Numéro de plan", "Rue", "Fichier", "Page", "Étiquette lue", "Type supposé", "Couleur appliquée",
+              "Confiance", "Raison du doute", "Vérifié", "Position x (px, 150 dpi)", "Position y (px, 150 dpi)"]
+CHECK_COL = 11  # colonne K : case à cocher
 
 
 def build_verifier(wb, plans, failed, notes):
     ws = wb.create_sheet("VÉRIFIER")
     ws.sheet_view.showGridLines = True
     rows = []
+    # chaque ligne : [plan, rue, fichier, page, étiquette, type, couleur, confiance, raison, x, y]
     for p in plans:
         for v in p.get("verify") or []:
             rows.append([p["plan"], p.get("street"), p.get("fileName"), 1, f"{v.get('id', '')} / {v.get('code', '')}",
@@ -612,9 +654,11 @@ def build_verifier(wb, plans, failed, notes):
         rows.append(["", "", "", "", "", "", "", "", n, "", ""])
     if not rows:
         rows.append(["", "", "", "", "Aucun service à vérifier", "", "", "", "", "", ""])
+    empty = len(rows) == 1 and rows[0][4] == "Aucun service à vérifier"
     ws.append(VERIF_HEAD)
-    for r in rows:
-        ws.append(r)
+    for k, r in enumerate(rows, start=2):
+        etat = "" if empty else f'=IF($K{k}=TRUE,"vérifié","à vérifier")'
+        ws.append([etat] + r[:9] + ["" if empty else False] + r[9:])
     thin = _thin_all()
     for c in ws[1]:
         c.font = Font(name="Calibri", sz=11, b=True, color=BLACK)
@@ -624,15 +668,82 @@ def build_verifier(wb, plans, failed, notes):
         for c in row:
             c.font = Font(name="Calibri", sz=11, color=BLACK)
             c.border = thin
-            c.alignment = Alignment(vertical="center", wrap_text=(c.column == 9))
-        row[7].number_format = "0%"
-    widths = [14, 30, 44, 7, 22, 16, 18, 11, 60, 14, 14]
+            c.alignment = Alignment(vertical="center", wrap_text=(c.column == 10))
+        row[8].number_format = "0%"
+        row[CHECK_COL - 1].alignment = Alignment(horizontal="center", vertical="center")
+    widths = [13, 14, 30, 44, 7, 22, 16, 18, 11, 60, 10, 14, 14]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[L(i)].width = w
     ws.freeze_panes = "A2"
+    last = len(rows) + 1
+    green = PatternFill("solid", start_color="FFC6EFCE", end_color="FFC6EFCE")
+    ws.conditional_formatting.add(f"A2:M{last}", FormulaRule(formula=["$K2=TRUE"], fill=green))
+    ws.auto_filter.ref = f"A1:M{last}"
 
 
-# ----------------------------------------------------------------- point d'entrée
+def _native_checkboxes(xlsx_bytes, sheet_name="VÉRIFIER", col="K"):
+    """Transforme les cellules booléennes de la colonne `col` en vraies cases à cocher Excel (Excel 365).
+    En cas de problème, renvoie le classeur tel quel (les cellules restent des VRAI/FAUX valides)."""
+    import re
+    import zipfile
+    try:
+        zin = zipfile.ZipFile(io.BytesIO(xlsx_bytes))
+        files = {n: zin.read(n) for n in zin.namelist()}
+        wbx = files["xl/workbook.xml"].decode("utf8")
+        m = re.search(r'<sheet [^>]*name="%s"[^>]*r:id="([^"]+)"' % re.escape(sheet_name), wbx)
+        rels = files["xl/_rels/workbook.xml.rels"].decode("utf8")
+        rid = m.group(1)
+        target = re.search(r'<Relationship [^>]*Id="%s"[^>]*Target="([^"]+)"' % rid, rels) or \
+            re.search(r'<Relationship [^>]*Target="([^"]+)"[^>]*Id="%s"' % rid, rels)
+        path = "xl/" + target.group(1).lstrip("/").replace("xl/", "")
+        sheet = files[path].decode("utf8")
+        cells = re.findall(r'<c r="%s(\d+)"([^>]*?)t="b"' % col, sheet)
+        styles_ids = set(re.findall(r'<c r="%s\d+"[^>]*?s="(\d+)"[^>]*?t="b"' % col, sheet))
+        if not styles_ids:
+            return xlsx_bytes
+        sid = int(sorted(styles_ids)[0])
+        # le style ne doit servir qu'à ces cellules
+        if len(re.findall(r' s="%d"' % sid, sheet)) != len(re.findall(r'<c r="%s\d+"[^>]*?s="%d"' % (col, sid), sheet)):
+            return xlsx_bytes
+        styles = files["xl/styles.xml"].decode("utf8")
+        cx = re.search(r"<cellXfs[^>]*>(.*?)</cellXfs>", styles, re.S)
+        xfs = list(re.finditer(r"<xf\b[^>]*?(?:/>|>.*?</xf>)", cx.group(1), re.S))
+        xf = xfs[sid].group(0)
+        ext = ('<extLst><ext uri="{C7286773-470A-42A8-94C5-96B5CB345126}" '
+               'xmlns:xfpb="http://schemas.microsoft.com/office/spreadsheetml/2022/featurepropertybag">'
+               '<xfpb:xfComplement i="0"/></ext></extLst>')
+        if xf.endswith("/>"):
+            new_xf = xf[:-2] + ">" + ext + "</xf>"
+        else:
+            new_xf = xf[:-len("</xf>")] + ext + "</xf>"
+        start = cx.start(1) + xfs[sid].start()
+        styles = styles[:start] + new_xf + styles[start + len(xf):]
+        files["xl/styles.xml"] = styles.encode("utf8")
+        files["xl/featurePropertyBag/featurePropertyBag.xml"] = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<FeaturePropertyBags xmlns="http://schemas.microsoft.com/office/spreadsheetml/2022/featurepropertybag">'
+            '<bag type="Checkbox"/><bag type="XFControls"><bagId k="CellControl">0</bagId></bag>'
+            '<bag type="XFComplement"><bagId k="XFControls">1</bagId></bag>'
+            '<bag type="XFComplements" extRef="XFComplementsMapperExtRef"><a k="MappedFeaturePropertyBags">'
+            '<bagId>2</bagId></a></bag></FeaturePropertyBags>').encode("utf8")
+        ct = files["[Content_Types].xml"].decode("utf8")
+        ct = ct.replace("</Types>", '<Override PartName="/xl/featurePropertyBag/featurePropertyBag.xml" '
+                        'ContentType="application/vnd.ms-excel.featurepropertybag+xml"/></Types>')
+        files["[Content_Types].xml"] = ct.encode("utf8")
+        rels = rels.replace("</Relationships>", '<Relationship Id="rIdFPB1" '
+                            'Type="http://schemas.microsoft.com/office/2022/11/relationships/FeaturePropertyBag" '
+                            'Target="featurePropertyBag/featurePropertyBag.xml"/></Relationships>')
+        files["xl/_rels/workbook.xml.rels"] = rels.encode("utf8")
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            for n in zin.namelist():
+                z.writestr(n, files[n])
+            z.writestr("xl/featurePropertyBag/featurePropertyBag.xml", files["xl/featurePropertyBag/featurePropertyBag.xml"])
+        return out.getvalue()
+    except Exception:
+        return xlsx_bytes
+
+
 def build_xlsx(data):
     """data = {"plans": [...], "failed": [...], "notes": [...]} -> octets du fichier .xlsx"""
     tpl = load_workbook(TEMPLATE)
@@ -641,9 +752,10 @@ def build_xlsx(data):
         p["arr"] = p.get("arr") or ""
     wb = Workbook()
     wb.remove(wb.active)
-    info = build_planage(wb, tpl, plans)
-    build_pavage(wb, tpl, plans)
-    build_ajustement(wb, tpl, plans)
+    progs = _prog_list(plans, data.get("programmes"))
+    info = build_planage(wb, tpl, plans, progs)
+    build_pavage(wb, tpl, plans, progs)
+    build_ajustement(wb, tpl, plans, progs)
     build_delai(wb, tpl, plans, info["first"])
     build_minplanage(wb, tpl, plans, info["first"])
     build_signalisation(wb, tpl, plans, info["first"], info["first"])
@@ -651,4 +763,4 @@ def build_xlsx(data):
     wb.calculation.fullCalcOnLoad = True
     out = io.BytesIO()
     wb.save(out)
-    return out.getvalue()
+    return _native_checkboxes(out.getvalue())

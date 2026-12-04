@@ -703,12 +703,14 @@ def dtsi_pages(pdf_bytes, dpi=110, max_pages=8):
             f.write(pdf_bytes)
         txt = subprocess.run(["pdftotext", src, "-"], capture_output=True, timeout=240).stdout.decode("utf-8", "ignore")
         pages_txt = txt.split("\f")
+        progs = programmes(txt)
+        street_annexes = set(progs["annexes"]) or {"V1", "V2"}
         current, found = None, []
         for i, t in enumerate(pages_txt):
             m = re.search(r"Annexe\s+V\s*(\d)", t)
             if m:
                 current = "V" + m.group(1)
-            if current in ("V1", "V2") and re.search(r"PL-VO-\d+", t):
+            if current in street_annexes and re.search(r"PL-VO-\d+", t):
                 found.append((i + 1, current))
         found = found[:max_pages]
         for pno, annex in found:
@@ -775,6 +777,7 @@ def parse_annex_page(page):
     gbr_x = hc("Limite")
     if gbr_x is None:
         gbr_x = hc("GBR")
+    type_x = hc("Type")  # colonne « Type d'intervention »
 
     def row_edges(x):
         from collections import Counter
@@ -808,8 +811,14 @@ def parse_annex_page(page):
         txt = {"rue": [], "de": [], "a": []}
         vtm = False
         gbr = None
+        typ = None
         for w in sorted(band, key=lambda w: (round(w["top"]), w["x0"])):
             t = w["text"]
+            if type_x is not None and re.fullmatch(r"\d", t):
+                same = (col_of(w["cx"]) == col_of(type_x)) if len(xs) >= 3 else abs(w["cx"] - type_x) < 20
+                if same:
+                    typ = int(t)
+                    continue
             if t == "OUI":
                 if right_heads:
                     nearest = min(right_heads, key=lambda h: abs(h["cx"] - w["cx"]))
@@ -833,7 +842,7 @@ def parse_annex_page(page):
             return re.sub(r"-\s+(?=\S)", "-", " ".join(parts))
 
         rows.append({"plan": p["text"], "arr": arr, "rue": _j(txt["rue"]), "de": _j(txt["de"]),
-                     "a": _j(txt["a"]), "vtm": vtm, "limite_gbr": gbr})
+                     "a": _j(txt["a"]), "vtm": vtm, "limite_gbr": gbr, "type": typ})
     last = ""
     for r in rows:
         if r["arr"]:
@@ -859,17 +868,39 @@ def dtsi_rows(pdf_bytes):
             f.write(pdf_bytes)
         txt = subprocess.run(["pdftotext", src, "-"], capture_output=True, timeout=240).stdout.decode("utf-8", "ignore")
         pages_txt = txt.split("\f")
+        progs = programmes(txt)
+        street_annexes = set(progs["annexes"]) or {"V1", "V2"}
         current, found = None, []
         for i, t in enumerate(pages_txt):
             m = re.search(r"Annexe\s+V\s*(\d)", t)
             if m:
                 current = "V" + m.group(1)
-            if current in ("V1", "V2") and re.search(r"PL-VO-\d+", t):
+            if current in street_annexes and re.search(r"PL-VO-\d+", t):
                 found.append((i + 1, current))
         with pdfplumber.open(src) as pdf:
             for pno, annex in found[:12]:
                 for r in parse_annex_page(pdf.pages[pno - 1]):
                     r["annex"] = annex
                     r["page"] = pno
+                    r["programme"] = (progs["types"].get(r.get("type")) or progs["annexes"].get(annex) or "PCPR")
                     out.append(r)
-    return {"rows": out, "n_pages": len(pages_txt) - 1}
+    names = []
+    for p in list(progs["types"].values()) + list(progs["annexes"].values()):
+        if p not in names:
+            names.append(p)
+    return {"rows": out, "n_pages": len(pages_txt) - 1, "programmes": names, "types": progs["types"]}
+
+
+def _prog_name(base, plus):
+    return base.upper() + ("+" if plus else "")
+
+
+def programmes(txt):
+    """Programmes de travaux du DTSI-V : par type d'intervention (art. 7.1 « Intervention de type N PCPR+ »)
+    et par annexe (« V1 – Liste des rues (PCPR) », « V2 – Tableau PCPR + »)."""
+    types, annexes = {}, {}
+    for m in re.finditer(r"Intervention\s+de\s+type\s+(\d+)\s*[:\-–]?\s*(PRCPR|PCPR)\s*(\+)?", txt, re.I):
+        types.setdefault(int(m.group(1)), _prog_name(m.group(2), m.group(3)))
+    for m in re.finditer(r"\bV\s*(\d)\s*[–\-]\s*(?:Tableau|Liste\s+des\s+rues)\s*\(?\s*(PRCPR|PCPR)\s*(\+)?", txt, re.I):
+        annexes.setdefault("V" + m.group(1), _prog_name(m.group(2), m.group(3)))
+    return {"types": types, "annexes": annexes}
