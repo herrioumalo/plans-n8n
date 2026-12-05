@@ -1137,9 +1137,22 @@ def parse_annex_page(page):
         hi = min([e for e in edges if e > y], default=None)
         return (default_lo if lo is None else lo), (default_hi if hi is None else hi)
 
+    # bandes des lignes : à mi-chemin entre deux numéros de plan consécutifs (le texte des cellules est centré sur
+    # la ligne du numéro). Les traits horizontaux ne suffisent pas : certains devis dessinent chaque cellule et
+    # chaque ligne de texte avec des rectangles, ce qui coupe les cellules de plusieurs lignes.
+    cys = [p["cy"] for p in plans]
+    mids = [(a + b) / 2 for a, b in zip(cys, cys[1:])]
     rows = []
-    for p in plans:
-        lo, hi = interval(plan_edges, p["cy"], head_bottom + 1, p["bottom"] + 3)
+    for pi, p in enumerate(plans):
+        lo_e, hi_e = interval(plan_edges, p["cy"], head_bottom + 1, p["bottom"] + 3)
+        lo_m = mids[pi - 1] if pi > 0 else min(lo_e, head_bottom + 1)
+        hi_m = mids[pi] if pi < len(mids) else max(hi_e, p["cy"] + (p["cy"] - lo_m))
+        # les traits délimitent la ligne s'ils l'encadrent vraiment ; s'ils ne laissent qu'une bande étroite autour
+        # du numéro (rectangles par ligne de texte), on prend la bande à mi-chemin
+        if (hi_e - lo_e) >= 0.6 * (hi_m - lo_m):
+            lo, hi = lo_e, hi_e
+        else:
+            lo, hi = lo_m, hi_m
         xs = _dedupe([e["x0"] for e in vedges if e["top"] <= lo + 2 and e["bottom"] >= hi - 2], tol=8)
         if len(xs) >= 3:
             def col_of(x):
@@ -1160,7 +1173,7 @@ def parse_annex_page(page):
                 if same:
                     typ = int(t)
                     continue
-            if t == "OUI":
+            if t in ("OUI", "Requis", "REQUIS"):     # VTM : « OUI » (532804, 532904) ou « Requis » (530805)
                 if right_heads:
                     nearest = min(right_heads, key=lambda h: abs(h["cx"] - w["cx"]))
                     if nearest["text"] == "VTM":
@@ -1184,6 +1197,15 @@ def parse_annex_page(page):
 
         rows.append({"plan": p["text"], "arr": arr, "rue": _j(txt["rue"]), "de": _j(txt["de"]),
                      "a": _j(txt["a"]), "vtm": vtm, "limite_gbr": gbr, "type": typ})
+    # arrondissement écrit une seule fois dans une cellule fusionnée qui couvre toute la page : si aucune ligne
+    # n'en a reçu, chacune prend l'arrondissement écrit le plus près d'elle dans la colonne ARR.
+    if rows and all(not r["arr"] for r in rows):
+        aw = [w for w in words if w["bottom"] >= head_bottom and abs(w["cx"] - cols["arr"]) < 25
+              and re.fullmatch(r"[A-ZÉÈ]{2,5}", w["text"])]
+        if aw:
+            for r, p in zip(rows, plans):
+                if not r["arr"]:
+                    r["arr"] = min(aw, key=lambda w: abs(w["cy"] - p["cy"]))["text"]
     last = ""
     for r in rows:
         if r["arr"]:
