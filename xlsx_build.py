@@ -179,14 +179,13 @@ def _prog_list(plans, declared):
 
 
 def _comparison_layout(plans, first, progs, styles):
-    """Lignes du tableau de comparaison : une paire (plan, Bordereau) par programme, puis Pont.
+    """Lignes du tableau de comparaison : une paire (plan, Bordereau) par programme de travaux du DTSI-V.
     styles = (ligne plan PCPR, ligne Bordereau PCPR, ligne plan PRCPR, ligne Bordereau PRCPR, Pont plan, Pont Bordereau)."""
     layout = []
     for pr in progs:
         sp, sb = (styles[2], styles[3]) if pr.startswith("PRCPR") else (styles[0], styles[1])
         layout.append((f"{pr} plan", sp, [first + i for i, p in enumerate(plans) if _prog(p) == pr]))
         layout.append((f"{pr} Bordereau", sb, None))
-    layout += [("Pont plan", styles[4], None), ("Pont Bordereau", styles[5], None)]
     return layout
 
 
@@ -287,7 +286,7 @@ def build_planage(wb, tpl, plans, progs):
         c0 = g0 + 6 * gi
         for k2 in range(5):
             col = L(c0 + k2)
-            ws[f"{col}{rt}"] = "=" + "+".join(f"{col}{rows_at[n + ' plan']}" for n in progs + ["Pont"])
+            ws[f"{col}{rt}"] = "=" + "+".join(f"{col}{rows_at[n + ' plan']}" for n in progs)
         ws[f"{L(c0 + 5)}{rt}"] = _ratio(f"{L(c0)}{rt}", f"{L(c0 + 4)}{rt}")
     rb = rt + 1
     st.row_h(rb, 42)
@@ -298,7 +297,7 @@ def build_planage(wb, tpl, plans, progs):
         c0 = g0 + 6 * gi
         for k2 in range(6):
             col = L(c0 + k2)
-            ws[f"{col}{rb}"] = "=" + "+".join(f"{col}{rows_at[n + ' Bordereau']}" for n in progs + ["Pont"])
+            ws[f"{col}{rb}"] = "=" + "+".join(f"{col}{rows_at[n + ' Bordereau']}" for n in progs)
     rp = rb + 3
     for k, (lab, unit_row, num_off, unit) in enumerate([("Production :", 45, 0, "m2 / Hr"), ("", 46, 1, "tm / Hr")]):
         r = rp + k
@@ -422,8 +421,8 @@ def build_pavage(wb, tpl, plans, progs):
         c0 = g0 + 6 * gi
         for k2 in range(5):
             col = L(c0 + k2)
-            ws[f"{col}{rt}"] = "=" + "+".join(f"{col}{rows_at[n + ' plan']}" for n in progs + ["Pont"])
-            ws[f"{col}{rb}"] = "=" + "+".join(f"{col}{rows_at[n + ' Bordereau']}" for n in progs + ["Pont"])
+            ws[f"{col}{rt}"] = "=" + "+".join(f"{col}{rows_at[n + ' plan']}" for n in progs)
+            ws[f"{col}{rb}"] = "=" + "+".join(f"{col}{rows_at[n + ' Bordereau']}" for n in progs)
         ws[f"{L(c0 + 5)}{rt}"] = _ratio(f"{L(c0 + 1)}{rt}", f"{L(c0 + 4)}{rt}")
     rp = rb + 2
     for k, (lab, unit_row, num_off, unit) in enumerate([("Production :", 47, 0, "m2 / Hr"), ("", 48, 1, "tm / Hr")]):

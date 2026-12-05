@@ -138,20 +138,77 @@ def make_tiles(pdf_bytes):
 
         cx, cy = int(W * 0.86), int(H * 0.82)
         cart = render(src, td, DPI, (cx, cy, W - cx, int(H * 0.995) - cy))
-        fx0, fy0, fx1, fy1, plan_no = _text_info(pdf_bytes)
+        # encadré TECHNIQUE : 1) cadre mesuré sur les traits du plan ; 2) secours : texte du PDF ; 3) cadre fixe
+        fx0, fy0, fx1, fy1, plan_no, tech_src = _text_info(pdf_bytes)
+        found = _tech_box(src, td)
+        if found:
+            fx0, fy0, fx1, fy1 = found
+            tech_src = "cadre"
         tx0, ty0 = int(W * fx0), int(H * fy0)
         tech = render(src, td, DPI, (tx0, ty0, int(W * fx1) - tx0, int(H * fy1) - ty0))
     return {"page": {"w_pt": w_pt, "h_pt": h_pt, "dpi": DPI, "w_px": W, "h_px": H},
             "bands": len(bands), "tiles": tiles, "plan_no": plan_no,
             "cartouche": {"mime": "image/jpeg", "image_b64": _b64_jpeg(cart)},
-            "technique": {"mime": "image/jpeg", "image_b64": _b64_jpeg(tech, 85)}}
+            "technique": {"mime": "image/jpeg", "image_b64": _b64_jpeg(tech, 85), "source": tech_src}}
+
+
+TECH_DPI = 50   # résolution de repérage des cadres
+
+
+def _tech_box(src, td):
+    """Repère l'encadré « Technique(s) » d'après les traits du plan (fonctionne avec ou sans texte dans le PDF).
+    Les traits longs (horizontaux et verticaux) délimitent des cases ; l'encadré est la case de droite d'une paire
+    « colonne étroite (titre vertical Technique(s)) + grande case de texte » de même hauteur, dans le quart inférieur droit.
+    Renvoie (x0, y0, x1, y1) en fractions de la page affichée, ou None."""
+    try:
+        g = np.asarray(render(src, td, TECH_DPI).convert("L"))
+        H, W = g.shape
+        ink = (g < 160).astype(np.uint8)
+        hk = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(W * 0.04))), np.uint8))
+        vk = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((max(5, int(H * 0.04)), 1), np.uint8))
+        lines = cv2.dilate(hk | vk, np.ones((3, 3), np.uint8))
+        n, _, st, _ = cv2.connectedComponentsWithStats(1 - lines, connectivity=4)
+        cells = []
+        for i in range(1, n):
+            x, y, w, h, a = (int(v) for v in st[i])
+            if x < 0.4 * W or y < 0.4 * H or a < 0.6 * w * h:
+                continue
+            cells.append((x, y, x + w, y + h))
+        big = [c for c in cells if 0.10 * W < c[2] - c[0] < 0.45 * W and 0.05 * H < c[3] - c[1] < 0.30 * H]
+        tol = max(4, int(0.006 * H))
+
+        def has_label(c):
+            return any(0 < c[0] - d[2] < 12 and (d[2] - d[0]) < 0.05 * W and abs(d[1] - c[1]) <= tol
+                       and abs(d[3] - c[3]) <= tol for d in cells)
+
+        cand = [c for c in big if has_label(c)]
+        if not cand:
+            cand = [c for c in big if c[2] < 0.9 * W and c[3] < 0.93 * H]
+        if not cand:
+            return None
+        x0, y0, x1, y1 = max(cand, key=lambda c: (c[2] - c[0]) * (c[3] - c[1]))
+        # texte qui déborde du cadre (ex. « D'UN » écrit par-dessus le trait de droite) : on élargit jusqu'à
+        # la première colonne vide, sans dépasser 3 % de la largeur de la page
+        text = ink & (1 - lines)
+        lim = min(W - 1, x1 + int(0.03 * W))
+        xe = x1 + 6                     # juste après l'épaisseur du trait de droite
+        while xe < lim and text[y0:y1, xe:xe + 3].any():
+            xe += 3
+        if xe > x1 + 6:
+            x1 = xe
+        m = 4  # petite marge : on garde les traits du cadre
+        return (max(0, x0 - m) / W, max(0, y0 - m) / H, min(W, x1 + m) / W, min(H, y1 + m) / H)
+    except Exception:
+        return None
 
 
 def _text_info(pdf_bytes):
     """Cadre de l'encadré TECHNIQUE (fractions de page) et numéro de plan, lus dans le texte du PDF.
-    Les plans sans texte (vectorisés) gardent le cadre fixe et n'ont pas de numéro."""
+    Sert de secours quand le cadre n'est pas repéré sur les traits. Les plans sans texte gardent le cadre fixe.
+    Renvoie (x0, y0, x1, y1, numéro de plan, source) avec source = « texte » ou « fixe »."""
     box = (TECH_X0, TECH_Y0, TECH_X1, TECH_Y1)
     plan_no = ""
+    source = "fixe"
     try:
         import pdfplumber
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
@@ -174,11 +231,27 @@ def _text_info(pdf_bytes):
                     x0 = min(e["x0"] for e in left)
                     x1 = min(e["x0"] for e in right)
                     y0, y1 = le["top"], le["bottom"]
+                    # aucun mot de l'encadré ne doit être coupé : le bord droit couvre au moins tout le texte
+                    # (on suit chaque ligne de texte de gauche à droite tant que les mots se suivent,
+                    #  pour ne pas englober le texte du cartouche voisin)
+                    inside = sorted((w for w in words if w["top"] >= y0 and w["bottom"] <= y1 and t["x0"] - 5 <= w["x0"] < x1),
+                                    key=lambda w: (round(w["top"]), w["x0"]))
+                    others = [w for w in words if w["top"] >= y0 and w["bottom"] <= y1 and w["x0"] >= x1]
+                    ends = []
+                    for w in inside:
+                        end = w["x1"]
+                        for o in sorted((o for o in others if abs(o["top"] - w["top"]) < 2), key=lambda o: o["x0"]):
+                            if o["x0"] - end < 12:
+                                end = max(end, o["x1"])
+                        ends.append(end)
+                    if ends:
+                        x1 = max(x1, max(ends) + 8)
                     if (x1 - x0) > 0.05 * W and (y1 - y0) > 0.03 * H:
                         box = ((x0 - 5) / W, (y0 - 5) / H, min(1.0, (x1 + 5) / W), min(1.0, (y1 + 5) / H))
+                        source = "texte"
     except Exception:
         pass
-    return box + (plan_no,)
+    return box + (plan_no, source)
 
 
 # ---------- classification ----------
