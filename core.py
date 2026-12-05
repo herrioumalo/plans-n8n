@@ -296,10 +296,19 @@ def _text_info(pdf_bytes):
             p = pdf.pages[0]
             W, H = float(p.width), float(p.height)
             words = p.extract_words()
-            m = [re.search(r"PL-[A-Z]{2}-\d+", w["text"]) for w in words]
-            m = [x.group(0) for x in m if x]
-            if m:
-                plan_no = Counter(m).most_common(1)[0][0]
+            # numéro du plan : celui du cartouche (case « No de plan », en bas à droite) ; les autres mentions
+            # (« 530805-PL-VO-217 » sur les lignes d'appariement) désignent souvent les plans voisins
+            exact = [w for w in words if re.fullmatch(r"PL-[A-Z]{2}-\d+", w["text"])]
+            cart = [w for w in exact if w["x0"] > 0.75 * W and w["top"] > 0.85 * H]
+            if cart:
+                plan_no = cart[0]["text"]
+            elif exact:
+                plan_no = Counter(w["text"] for w in exact).most_common(1)[0][0]
+            else:
+                m = [re.search(r"PL-[A-Z]{2}-\d+", w["text"]) for w in words]
+                m = [x.group(0) for x in m if x]
+                if m:
+                    plan_no = Counter(m).most_common(1)[0][0]
             t = [w for w in words if w["text"].upper().startswith("TECHNIQUE") and w["top"] > 0.5 * H and w["x0"] > 0.4 * W]
             if t:
                 t = t[0]
@@ -337,15 +346,20 @@ def _text_info(pdf_bytes):
 
 # ---------- lecture directe du texte du PDF (plans au format récent) ----------
 LBL_ID = re.compile(r"^((?:P|R|CV|BV|BG|PR)\d{1,3})(?:/([A-Z]{2,4})\.?)?/?$")
-LBL_CODE = re.compile(r"^/?([A-Z]{2,4})\.?$")
+LBL_CODE = re.compile(r"^/?([A-Z]{2,4})((?:\+[A-Z]{2,4})*)\.?$")   # « AJ », « CTR », « AJ+REP », « CONT+REP »
 CONT_ID = re.compile(r"^[A-Z]{1,6}\.?$")
+OBJ_ID = re.compile(r"^[A-Z]{1,4}\d{1,3}$")          # ouvrage nommé au-dessus d'un « CONT » (ex. HQ02)
 
 
 def _words(chars):
     """Regroupe les caractères en mots : même ligne (même haut à 1,5 pt près, le texte peut être très légèrement
     incliné), caractères qui se suivent. (extract_words de pdfplumber coupe parfois des étiquettes comme « R01 »
     quand des lignes voisines s'entremêlent.)"""
-    cs = sorted((c for c in chars if c.get("upright", True) and c["text"].strip()), key=lambda c: c["top"])
+    def straight(c):            # texte horizontal (les chaînages « 04+60 » sont écrits à la verticale)
+        m = c.get("matrix") or (1, 0, 0, 1)
+        return c.get("upright", True) and abs(m[1]) <= abs(m[0]) * 0.2
+
+    cs = sorted((c for c in chars if straight(c) and c["text"].strip()), key=lambda c: c["top"])
     lines = []
     for c in cs:
         # nouvelle ligne quand le haut des caractères saute (les lignes de texte sont espacées de plusieurs pt)
@@ -358,14 +372,16 @@ def _words(chars):
     for _, lc in lines:
         cur = None
         for c in sorted(lc, key=lambda c: c["x0"]):
-            if cur and -1.5 <= c["x0"] - cur["x1"] < 0.25 * max(c.get("size", 8), 4):
+            if (cur and -1.5 <= c["x0"] - cur["x1"] < 0.25 * max(c.get("size", 8), 4)
+                    and abs(c["top"] - cur["top"]) < 1.5 and abs(c.get("size", 8) - cur["size"]) < 0.6):
                 cur["text"] += c["text"]
                 cur["x1"] = max(cur["x1"], c["x1"])
                 cur["bottom"] = max(cur["bottom"], c["bottom"])
             else:
                 if cur:
                     words.append(cur)
-                cur = {"text": c["text"], "x0": c["x0"], "x1": c["x1"], "top": c["top"], "bottom": c["bottom"]}
+                cur = {"text": c["text"], "x0": c["x0"], "x1": c["x1"], "top": c["top"], "bottom": c["bottom"],
+                       "size": c.get("size", 8)}
         if cur:
             words.append(cur)
     return words
@@ -404,7 +420,7 @@ def _read_text(pdf_bytes, zone, tbox, dpi=DPI):
                 continue
             m = LBL_CODE.match(zw[j]["text"])
             if m:
-                return j, m.group(1)
+                return j, m.group(1) + m.group(2)
             break
         # dessous : code centré ou aligné sous l'identifiant
         below = [j for j, o in enumerate(zw) if j not in used and j != i and 3 < o["top"] - w["top"] < 18
@@ -413,12 +429,15 @@ def _read_text(pdf_bytes, zone, tbox, dpi=DPI):
         for j in below:
             m = LBL_CODE.match(zw[j]["text"])
             if m:
-                return j, m.group(1)
+                return j, m.group(1) + m.group(2)
         return None, ""
 
     dets = []
 
     def add(ident, code, ws):
+        extra = ""
+        if "+" in code:                     # « AJ+REP » : action principale AJ, complément noté
+            code, extra = code.split("+", 1)[0], code.split("+", 1)[1]
         x0 = min(w["x0"] for w in ws)
         x1 = max(w["x1"] for w in ws)
         y0 = min(w["top"] for w in ws)
@@ -426,7 +445,8 @@ def _read_text(pdf_bytes, zone, tbox, dpi=DPI):
         lx, ly = (x0 + x1) / 2 * k, (y0 + y1) / 2 * k
         dets.append({"id": ident, "code": code, "x_px": round(lx), "y_px": round(ly), "lx": round(lx, 1),
                      "ly": round(ly, 1), "conf": 1.0 if code else 0.5,
-                     "note": "" if code else "code d'action non trouvé à côté de l'identifiant", "src": "texte"})
+                     "note": "" if code else "code d'action non trouvé à côté de l'identifiant",
+                     "extra": extra, "src": "texte"})
 
     for i, w in enumerate(zw):
         m = LBL_ID.match(w["text"])
@@ -442,14 +462,22 @@ def _read_text(pdf_bytes, zone, tbox, dpi=DPI):
         add(m.group(1), code, ws)
     # contournements : « CONT. HQ » (le mot qui suit CONT. désigne l'ouvrage)
     for i, w in enumerate(zw):
-        if i in used or w["text"].rstrip(".") != "CONT":
+        if i in used or not re.fullmatch(r"CONT\.?(?:\+[A-Z]{2,4})*", w["text"]):
             continue
         used.add(i)
+        cx = (w["x0"] + w["x1"]) / 2
+        above = [j for j, o in enumerate(zw) if j not in used and 3 < w["top"] - o["top"] < 18
+                 and (abs((o["x0"] + o["x1"]) / 2 - cx) < 20 or abs(o["x0"] - w["x0"]) < 8) and OBJ_ID.match(o["text"])]
         nxt = sorted((j for j, o in enumerate(zw) if j not in used and abs(o["top"] - w["top"]) < 3
                       and 0 <= o["x0"] - w["x1"] < 25 and CONT_ID.match(o["text"])), key=lambda j: zw[j]["x0"])
         ws = [w]
         ident = f"CONT{sum(1 for d in dets if d['code'] == 'CONT') + 1}"   # pas d'ouvrage nommé : identifiant unique
-        if nxt:
+        if above:
+            j = min(above, key=lambda j: w["top"] - zw[j]["top"])
+            used.add(j)
+            ws.append(zw[j])
+            ident = zw[j]["text"]
+        elif nxt:
             used.add(nxt[0])
             ws.append(zw[nxt[0]])
             ident = zw[nxt[0]]["text"].rstrip(".")
@@ -830,6 +858,46 @@ VEC_LABEL_MAX = 90    # distance maximale (px à 150 dpi) entre l'étiquette imp
 ID_RE = re.compile(r"^(P|R|CV|BV|BG|PR)\d{1,3}$")
 
 
+def _grilles(lines):
+    """Petits symboles faits de traits courts serrés (grille de puisard hachurée) : (cx, cy, taille) en pt."""
+    segs = [l for l in lines if max(l["x1"] - l["x0"], l["bottom"] - l["top"]) <= 9]
+    n = len(segs)
+    if n == 0 or n > 20000:
+        return []
+    parent = list(range(n))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    order = sorted(range(n), key=lambda i: segs[i]["x0"])
+    for ai, a in enumerate(order):
+        A = segs[a]
+        for b in order[ai + 1:]:
+            B = segs[b]
+            if B["x0"] > A["x1"] + 1.5:
+                break
+            if B["top"] <= A["bottom"] + 1.5 and B["bottom"] >= A["top"] - 1.5:
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[ra] = rb
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(segs[i])
+    out = []
+    for g in groups.values():
+        if len(g) < 4:
+            continue
+        x0, x1 = min(l["x0"] for l in g), max(l["x1"] for l in g)
+        y0, y1 = min(l["top"] for l in g), max(l["bottom"] for l in g)
+        w, h = x1 - x0, y1 - y0
+        if 3 <= max(w, h) <= 16 and min(w, h) >= 1.5:
+            out.append(((x0 + x1) / 2, (y0 + y1) / 2, max(w, h)))
+    return out
+
+
 def _vector_snap(pdf_bytes, rows, dpi=DPI):
     """Plans avec texte réel (gabarit 2025) : l'étiquette est lue dans le texte du PDF et le symbole est le petit
     cercle vectoriel le plus proche. Renvoie l'ensemble des indices de lignes placées."""
@@ -841,12 +909,24 @@ def _vector_snap(pdf_bytes, rows, dpi=DPI):
             return set()
         words = [w for w in _words(p.chars) if ID_RE.match(w["text"])]
         circles = []
+        filled = [((c["x0"] + c["x1"]) / 2, (c["top"] + c["bottom"]) / 2) for c in p.curves
+                  if c.get("fill") and c["width"] < 6]
         for c in p.curves:
             w, h = c["width"], c["height"]
-            if 3 <= w <= 16 and abs(w - h) <= 0.15 * w:
-                cx, cy = (c["x0"] + c["x1"]) / 2 * k, (c["top"] + c["bottom"]) / 2 * k
+            if 2 <= w <= 16 and abs(w - h) <= 0.15 * w:     # dès 2 pt : petites vannes du gabarit 530805
+                ccx, ccy = (c["x0"] + c["x1"]) / 2, (c["top"] + c["bottom"]) / 2
+                # repère géodésique (cercle aux quartiers noircis) : ce n'est pas un service
+                if w > 6 and sum(1 for fx, fy in filled if (fx - ccx) ** 2 + (fy - ccy) ** 2 < (w / 2) ** 2) >= 4:
+                    continue
+                cx, cy = ccx * k, ccy * k
                 if all((cx - e[0]) ** 2 + (cy - e[1]) ** 2 > 4 for e in circles):
                     circles.append((cx, cy, w))
+        n_circ = len(circles)
+        # grilles de puisard dessinées en petits traits (rectangle hachuré, gabarit 530805) : symboles des « P »
+        for g in _grilles(p.lines):
+            cx, cy = g[0] * k, g[1] * k
+            if all((cx - e[0]) ** 2 + (cy - e[1]) ** 2 > (4 * k) ** 2 for e in circles):
+                circles.append((cx, cy, g[2]))
     if not words or not circles:
         return set()
     labels = [(w["text"], (w["x0"] + w["x1"]) / 2 * k, w["bottom"] * k) for w in words]
@@ -878,11 +958,17 @@ def _vector_snap(pdf_bytes, rows, dpi=DPI):
     for a, i in enumerate(idx):
         t, lx, ly = row_lab[i]
         small = rows[i]["type"].startswith(("BV", "BG"))
+        is_p = norm_id(rows[i]["id"]).startswith("P")
         for b, (cx, cy, w) in enumerate(circles):
+            if b >= n_circ and not is_p:         # une grille de puisard ne peut porter qu'une étiquette « P »
+                continue
             d = ((cx - lx) ** 2 + (cy - ly) ** 2) ** 0.5
             if d > VEC_LABEL_MAX:
                 continue
-            pen = 40 if (small and w > 8.0) or (not small and w < 7.0) else 0
+            if b >= n_circ:
+                pen = 0
+            else:
+                pen = 40 if (small and w > 8.0) or (not small and w < 7.0) else 0
             cost[a][b] = d + pen
     res = _hungarian(cost)
     placed = set()
