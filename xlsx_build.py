@@ -1,8 +1,28 @@
-"""Génère le classeur Excel (mêmes feuilles et même présentation que modele.xlsx).
+"""Génère le classeur Excel « BILAN services » (mêmes feuilles et même présentation que modele.xlsx).
 
 Le fichier modele.xlsx (relevé de quantités PA26-096) sert uniquement de gabarit de présentation :
 polices, bordures, largeurs, fusions, formats. Les valeurs sont remplacées, les couleurs de cellules supprimées
 et toutes les polices mises en noir.
+
+Entrée (JSON envoyé par le nœud n8n « Build workbook data ») :
+    {"plans": [{arr, plan, street, from, to, annex, programme, vtm, gbr, planage: [{mm, demolition?}],
+                layers: [{role, mix, mm}], tech_note, counts: {type: n}, verify: [...], problems: [...],
+                fileName, annex_missing}, ...],
+     "programmes": ["PCPR", "PCPR+", ...],   # programmes de travaux définis dans le DTSI-V
+     "failed": [noms des plans non traités], "notes": [remarques générales]}
+
+Feuilles produites (dans cet ordre) :
+    PLANAGE        une ligne par plan ; une colonne par épaisseur de planage (surfaces à saisir) ; tableau de
+                   comparaison avec les quantités du bordereau, une paire de lignes par programme
+    PAVAGE         idem par couche d'enrobé (correction, base, surface ; épaisseur croissante)
+    AJUSTEMENT     nombre de services à ajuster / remplacer / contourner par plan, sous-totaux par programme
+    Délai          plans par arrondissement (repris de PLANAGE), colonnes de durées à compléter, totaux
+    Min. planage   plans par arrondissement (repris de PLANAGE), colonnes à compléter, totaux et mobilisations
+    Signalisation  liste des plans et des rues (reprise de PLANAGE et PAVAGE), colonnes à compléter
+    VÉRIFIER       lignes à contrôler à la main, avec case à cocher « Vérifié » (ligne verte une fois cochée)
+
+Les cellules de calcul sont des formules Excel (SOMME, ratios...) : le classeur reste vivant quand on corrige
+une valeur à la main.
 """
 import io
 import os
@@ -14,8 +34,9 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import column_index_from_string as CI
 from openpyxl.utils import get_column_letter as L
 
-TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "modele.xlsx")
-BLACK = "FF000000"
+TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "modele.xlsx")   # gabarit de présentation
+BLACK = "FF000000"                # toutes les polices sont mises en noir (les couleurs du modèle ne sont pas reprises)
+# libellés et ordre des couches d'enrobé dans PAVAGE
 ROLE_LABEL = {"correction": "Couche de correction", "base": "Couche de base", "surface": "Couche de surface",
               "autre": "Couche"}
 ROLE_ORDER = {"correction": 0, "base": 1, "surface": 2, "autre": 3}
@@ -32,9 +53,11 @@ class Stamper:
     """Copie la présentation (sans couleurs) d'une feuille du gabarit vers une nouvelle feuille."""
 
     def __init__(self, src, dst):
-        self.src, self.dst = src, dst
+        self.src, self.dst = src, dst     # feuille du modèle, feuille à remplir
 
     def style(self, dcol, drow, scol, srow):
+        """Donne à la cellule (drow, dcol) la police, les bordures, l'alignement et le format de la cellule
+        source scol+srow du modèle ; renvoie la cellule destination."""
         s = self.src[f"{scol}{srow}"]
         d = self.dst.cell(row=drow, column=dcol)
         f = s.font
@@ -45,6 +68,7 @@ class Stamper:
         return d
 
     def col_dims(self, dcol, scol):
+        """Largeur (et masquage) de colonne recopiée du modèle."""
         sd = self.src.column_dimensions.get(scol)
         dd = self.dst.column_dimensions[L(dcol)]
         if sd is not None:
@@ -53,17 +77,20 @@ class Stamper:
             dd.hidden = bool(sd.hidden)
 
     def row_h(self, drow, srow):
+        """Hauteur de ligne recopiée du modèle."""
         h = self.src.row_dimensions[srow].height
         if h:
             self.dst.row_dimensions[drow].height = h
 
 
 def _thin_all():
+    """Bordure fine sur les quatre côtés."""
     t = Side(style="thin")
     return Border(left=t, right=t, top=t, bottom=t)
 
 
 def _sheet_view(src, dst):
+    """Affichage et mise en page reprises du modèle (quadrillage, zoom, paysage, une page en largeur)."""
     dst.sheet_view.showGridLines = src.sheet_view.showGridLines
     if src.sheet_view.zoomScale:
         dst.sheet_view.zoomScale = src.sheet_view.zoomScale
@@ -87,11 +114,12 @@ def _build_colmap(spec):
 
 
 def _range_letters(a, b):
+    """Lettres de colonnes de a à b inclus (« I », « L » -> I, J, K, L)."""
     return [L(i) for i in range(CI(a), CI(b) + 1)]
 
 
 def _arr_blocks(plans):
-    """[(arr, première_ligne_index, dernière_ligne_index)] sur la liste triée."""
+    """[(arr, première_ligne_index, dernière_ligne_index)] sur la liste triée (plans regroupés par arrondissement)."""
     blocks, i = [], 0
     while i < len(plans):
         j = i
@@ -103,6 +131,7 @@ def _arr_blocks(plans):
 
 
 def _put_arr(ws, st, col, first_row, plans, src_col, src_row):
+    """Colonne « Arrondissement » : une cellule fusionnée par bloc de plans du même arrondissement."""
     for arr, i, j in _arr_blocks(plans):
         r0, r1 = first_row + i, first_row + j
         for r in range(r0, r1 + 1):
@@ -148,19 +177,23 @@ def _map_merges(st, colmap, max_row, exclude=()):
 
 
 def _sum(col, rows):
+    """Formule Excel « =SUM(I6,I9,I12) » sur les lignes données de la colonne, ou None s'il n'y en a pas."""
     if not rows:
         return None
     return "=SUM(" + ",".join(f"{col}{r}" for r in rows) + ")"
 
 
 def _ratio(num, den):
+    """Formule de ratio qui affiche une cellule vide au lieu d'une erreur (division par zéro)."""
     return f'=IFERROR({num}/{den},"")'
 
 
 # ----------------------------------------------------------------- PLANAGE
+# Couleur de fond de chaque paire (ligne « plan » + ligne « Bordereau ») du tableau de comparaison :
+# PCPR bleu, PRCPR orange, Pont vert ; les autres programmes (PCPR+...) prennent les couleurs suivantes
 PAIR_FILLS = {"PCPR": "FFDDEBF7", "PRCPR": "FFFCE4D6", "Pont": "FFE2EFDA"}
 EXTRA_FILLS = ["FFFFF2CC", "FFE4DFEC", "FFF8CBAD", "FFD9E1F2", "FFEDEDED"]
-PROG_ORDER = ["PCPR", "PCPR+", "PRCPR", "PRCPR+"]
+PROG_ORDER = ["PCPR", "PCPR+", "PRCPR", "PRCPR+"]   # ordre d'affichage des programmes
 
 
 def _prog(p):
@@ -169,6 +202,7 @@ def _prog(p):
 
 
 def _prog_list(plans, declared):
+    """Programmes à afficher : ceux du DTSI-V, plus ceux des plans qui n'y figureraient pas, dans l'ordre PROG_ORDER."""
     names = [n for n in (declared or []) if n]
     for p in plans:
         if _prog(p) not in names:
@@ -203,13 +237,20 @@ def _fill_pairs(ws, rows_at, c_from, c_to):
 
 
 def build_planage(wb, tpl, plans, progs):
+    """Feuille PLANAGE : une ligne par plan (arrondissement, plan, rue, de, à) et, pour chaque épaisseur de planage
+    rencontrée dans le dossier, un bloc de 6 colonnes (« x » + quantité calculée + colonnes de saisie + production).
+    L'utilisateur saisit la surface ; la quantité (t) = surface x épaisseur x densité (D3 = 2,1 t/m³).
+    En bas : tableau de comparaison avec le bordereau (une paire de lignes par programme), TOTAL, Bordereau, production."""
     src = tpl["PLANAGE"]
     ws = wb.create_sheet("PLANAGE")
     st = Stamper(src, ws)
     _sheet_view(src, ws)
 
+    # groupes de colonnes : une épaisseur de planage (ou de démolition PCPR+) distincte = un bloc
     groups = sorted({(p_["mm"], bool(p_.get("demolition"))) for p in plans for p_ in p.get("planage", [])})
     n = len(plans)
+    # correspondance colonnes destination -> colonnes du modèle : A..H fixes, le bloc O..T répété par épaisseur,
+    # puis la partie droite AM..AU
     fixed = _range_letters("A", "H")
     tail = _range_letters("AM", "AU")
     block = _range_letters("O", "T")
@@ -218,13 +259,14 @@ def build_planage(wb, tpl, plans, progs):
     g0 = len(fixed) + 1  # première colonne du premier groupe
     tail0 = len(fixed) + 6 * len(groups) + 1
 
+    # en-tête (lignes 1 à 5) recopié du modèle, sauf la ligne 4 des blocs (épaisseur propre à chaque bloc)
     skip = set()
     for gi in range(len(groups)):
         for k in range(6):
             skip.add((g0 + 6 * gi + k, 4))
     _copy_header(st, colmap, range(1, 6), skip=skip)
     _map_merges(st, colmap, 5)
-    ws["D3"].value = 2.1
+    ws["D3"].value = 2.1          # densité de l'enrobé plané (t/m³), modifiable dans le classeur
     for gi, (mm, demo) in enumerate(groups):
         c0 = g0 + 6 * gi
         ws.cell(row=4, column=c0, value=mm)
@@ -232,6 +274,7 @@ def build_planage(wb, tpl, plans, progs):
         ws.cell(row=4, column=c0 + 1, value=lab)
         ws.merge_cells(start_row=4, start_column=c0 + 1, end_row=4, end_column=c0 + 5)
 
+    # lignes des plans à partir de la ligne 6 (présentation de la ligne 6 du modèle)
     first = 6
     for r in range(n):
         row = first + r
@@ -241,6 +284,7 @@ def build_planage(wb, tpl, plans, progs):
     last = first + n - 1
     _put_arr(ws, st, 1, first, plans, "A", 6)
 
+    # « x » dans le bloc de l'épaisseur du plan + formules : quantité (t) et production (quantité / heures)
     gcol = {g: g0 + 6 * i for i, g in enumerate(groups)}
     for i, p in enumerate(plans):
         r = first + i
@@ -258,7 +302,8 @@ def build_planage(wb, tpl, plans, progs):
             ws.cell(row=r, column=c0 + 5,
                     value=f'=IF(AND(ISNUMBER({sup}{r}),ISNUMBER({hrs}{r}),{hrs}{r}<>0),{sup}{r}/{hrs}{r},"")')
 
-    # blocs de bas de feuille
+    # blocs de bas de feuille : pour chaque programme, ligne « plan » (somme des plans du programme) et ligne
+    # « Bordereau » (quantités du bordereau de soumission, à saisir) pour comparer
     r0 = last + 3
     layout = _comparison_layout(plans, first, progs, (32, 33, 35, 36, 38, 39))
     rows_at = {}
@@ -318,6 +363,9 @@ def build_planage(wb, tpl, plans, progs):
 
 # ----------------------------------------------------------------- PAVAGE
 def build_pavage(wb, tpl, plans, progs):
+    """Feuille PAVAGE : même principe que PLANAGE, avec un bloc de 6 colonnes par couche d'enrobé distincte
+    (rôle + type d'enrobé + épaisseur), triées correction, base, surface puis épaisseur croissante.
+    Colonnes B à E reprises de PLANAGE par formule ; I = VTM requis (« OUI ») ; J = GBR ; D3 = densité 2,4 t/m³."""
     src = tpl["PAVAGE"]
     ws = wb.create_sheet("PAVAGE")
     st = Stamper(src, ws)
@@ -378,7 +426,7 @@ def build_pavage(wb, tpl, plans, progs):
             ws.cell(row=r, column=c0 + 5,
                     value=f'=IF(AND(ISNUMBER({L(c0 + 1)}{r}),ISNUMBER({hrs}{r}),{hrs}{r}<>0),{L(c0 + 1)}{r}/{hrs}{r},"")')
 
-    # ligne de totaux de la partie droite (AP..BB)
+    # ligne de totaux de la partie droite (AP..BB : quantités du modèle sommées sur tous les plans)
     rs = last + 2
     st.row_h(rs, 32)
     for dc, sl in enumerate(colmap, start=1):
@@ -444,12 +492,16 @@ def build_pavage(wb, tpl, plans, progs):
 
 # ----------------------------------------------------------------- AJUSTEMENT
 def build_ajustement(wb, tpl, plans, progs):
+    """Feuille AJUSTEMENT : nombre de services par plan et par type (colonnes du modèle, voir AJ_MAP), plus une
+    colonne par type de service à contourner rencontré (HQ_CONT, P_CONT...). En bas : TOTAL et un sous-total par
+    programme de travaux (PCPR, PCPR+...)."""
     src = tpl["AJUSTEMENT"]
     ws = wb.create_sheet("AJUSTEMENT")
     st = Stamper(src, ws)
     _sheet_view(src, ws)
 
     known = set(AJ_MAP)
+    # colonnes « Services à contourner » : une par type *_CONT présent dans le dossier (au moins une)
     cont = sorted({t for p in plans for t in p.get("counts", {}) if t == "CONT" or t.endswith("_CONT")})
     if not cont:
         cont = ["CONT"]
@@ -515,7 +567,7 @@ def build_ajustement(wb, tpl, plans, progs):
     for dc in count_cols:
         col = L(dc)
         ws[f"{col}{rt}"] = f"=SUM({col}{first}:{col}{last})"
-    # une ligne de sous-total par programme de travaux (PCPR, PCPR+, PRCPR...)
+    # une ligne de sous-total par programme de travaux (PCPR, PCPR+, PRCPR...) : somme des plans de ce programme
     rr = rt + 3
     for k, pr in enumerate(progs):
         r = rr + k
@@ -557,6 +609,7 @@ def _simple(wb, tpl, name, plans, hdr_rows, data_src_row, data_first, cols, plan
 
 
 def build_delai(wb, tpl, plans, pl_first):
+    """Feuille Délai : plan et rue repris de PLANAGE par formule ; ligne de totaux des colonnes E à M."""
     ws, st, colmap = _simple(wb, tpl, "Délai", plans, range(1, 4), 4, 4, None, None)
     n = len(plans)
     _put_arr(ws, st, 1, 4, plans, "A", 4)
@@ -577,6 +630,7 @@ def build_delai(wb, tpl, plans, pl_first):
 
 
 def build_minplanage(wb, tpl, plans, pl_first):
+    """Feuille Min. planage : plan et rue repris de PLANAGE ; totaux des colonnes E, M, R et W."""
     ws, st, colmap = _simple(wb, tpl, "Min. planage", plans, range(1, 5), 5, 5, None, None)
     n = len(plans)
     _put_arr(ws, st, 1, 5, plans, "A", 5)
@@ -596,6 +650,7 @@ def build_minplanage(wb, tpl, plans, pl_first):
 
 
 def build_signalisation(wb, tpl, plans, pl_first, pv_first):
+    """Feuille Signalisation : plan et rue repris de PLANAGE (A, B) et de PAVAGE (I, J) ; total de la colonne Y."""
     ws, st, colmap = _simple(wb, tpl, "Signalisation", plans, range(1, 3), 7, 3, None, None)
     n = len(plans)
     for i in range(n):
@@ -614,12 +669,18 @@ def build_signalisation(wb, tpl, plans, pl_first, pv_first):
 
 
 # ----------------------------------------------------------------- VÉRIFIER
+# Colonnes de VÉRIFIER : A = état (formule), B à J = description, K = case à cocher, L et M = position sur le plan
 VERIF_HEAD = ["État", "Numéro de plan", "Rue", "Fichier", "Page", "Étiquette lue", "Type supposé", "Couleur appliquée",
               "Confiance", "Raison du doute", "Vérifié", "Position x (px, 150 dpi)", "Position y (px, 150 dpi)"]
 CHECK_COL = 11  # colonne K : case à cocher
 
 
 def build_verifier(wb, plans, failed, notes):
+    """Feuille VÉRIFIER : tout ce qu'une personne doit contrôler sur les plans annotés.
+    Sources : lignes `verify` de /annotate (confiance faible, symbole non retrouvé, nomenclature inconnue, doublon),
+    problèmes de lecture (`problems`), types hors modèle, encadré TECHNIQUE non lu ou douteux, plan absent des annexes,
+    PDF en échec, remarques générales.
+    Cocher la case (colonne K) fait passer l'état à « vérifié » et colore la ligne en vert (mise en forme conditionnelle)."""
     ws = wb.create_sheet("VÉRIFIER")
     ws.sheet_view.showGridLines = True
     rows = []
@@ -654,6 +715,7 @@ def build_verifier(wb, plans, failed, notes):
     if not rows:
         rows.append(["", "", "", "", "Aucun service à vérifier", "", "", "", "", "", ""])
     empty = len(rows) == 1 and rows[0][4] == "Aucun service à vérifier"
+    # colonne A : formule d'état ; colonne K : valeur booléenne FAUX (devient une case à cocher, voir _native_checkboxes)
     ws.append(VERIF_HEAD)
     for k, r in enumerate(rows, start=2):
         etat = "" if empty else f'=IF($K{k}=TRUE,"vérifié","à vérifier")'
@@ -675,6 +737,7 @@ def build_verifier(wb, plans, failed, notes):
         ws.column_dimensions[L(i)].width = w
     ws.freeze_panes = "A2"
     last = len(rows) + 1
+    # ligne entière en vert quand la case K est cochée ; filtre automatique sur l'en-tête
     green = PatternFill("solid", start_color="FFC6EFCE", end_color="FFC6EFCE")
     ws.conditional_formatting.add(f"A2:M{last}", FormulaRule(formula=["$K2=TRUE"], fill=green))
     ws.auto_filter.ref = f"A1:M{last}"
@@ -682,12 +745,20 @@ def build_verifier(wb, plans, failed, notes):
 
 def _native_checkboxes(xlsx_bytes, sheet_name="VÉRIFIER", col="K"):
     """Transforme les cellules booléennes de la colonne `col` en vraies cases à cocher Excel (Excel 365).
-    En cas de problème, renvoie le classeur tel quel (les cellules restent des VRAI/FAUX valides)."""
+    En cas de problème, renvoie le classeur tel quel (les cellules restent des VRAI/FAUX valides).
+
+    openpyxl ne sait pas créer ces cases : on modifie directement le XML du fichier .xlsx (une archive zip).
+    Une case à cocher Excel est un style de cellule qui porte une extension « featurePropertyBag » :
+      1. style (xf) des cellules de la colonne K : ajout de <xfpb:xfComplement i="0"/> ;
+      2. nouvelle partie xl/featurePropertyBag/featurePropertyBag.xml qui déclare le contrôle « Checkbox » ;
+      3. déclaration de cette partie dans [Content_Types].xml et dans les relations du classeur.
+    Structure identique à celle produite par la bibliothèque XlsxWriter (insert_checkbox)."""
     import re
     import zipfile
     try:
         zin = zipfile.ZipFile(io.BytesIO(xlsx_bytes))
         files = {n: zin.read(n) for n in zin.namelist()}
+        # fichier XML de la feuille VÉRIFIER (retrouvé via workbook.xml et ses relations)
         wbx = files["xl/workbook.xml"].decode("utf8")
         m = re.search(r'<sheet [^>]*name="%s"[^>]*r:id="([^"]+)"' % re.escape(sheet_name), wbx)
         rels = files["xl/_rels/workbook.xml.rels"].decode("utf8")
@@ -704,6 +775,7 @@ def _native_checkboxes(xlsx_bytes, sheet_name="VÉRIFIER", col="K"):
         # le style ne doit servir qu'à ces cellules
         if len(re.findall(r' s="%d"' % sid, sheet)) != len(re.findall(r'<c r="%s\d+"[^>]*?s="%d"' % (col, sid), sheet)):
             return xlsx_bytes
+        # 1) extension « case à cocher » ajoutée au style des cellules de la colonne K
         styles = files["xl/styles.xml"].decode("utf8")
         cx = re.search(r"<cellXfs[^>]*>(.*?)</cellXfs>", styles, re.S)
         xfs = list(re.finditer(r"<xf\b[^>]*?(?:/>|>.*?</xf>)", cx.group(1), re.S))
@@ -718,6 +790,7 @@ def _native_checkboxes(xlsx_bytes, sheet_name="VÉRIFIER", col="K"):
         start = cx.start(1) + xfs[sid].start()
         styles = styles[:start] + new_xf + styles[start + len(xf):]
         files["xl/styles.xml"] = styles.encode("utf8")
+        # 2) déclaration du contrôle « Checkbox »
         files["xl/featurePropertyBag/featurePropertyBag.xml"] = (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
             '<FeaturePropertyBags xmlns="http://schemas.microsoft.com/office/spreadsheetml/2022/featurepropertybag">'
@@ -725,6 +798,7 @@ def _native_checkboxes(xlsx_bytes, sheet_name="VÉRIFIER", col="K"):
             '<bag type="XFComplement"><bagId k="XFControls">1</bagId></bag>'
             '<bag type="XFComplements" extRef="XFComplementsMapperExtRef"><a k="MappedFeaturePropertyBags">'
             '<bagId>2</bagId></a></bag></FeaturePropertyBags>').encode("utf8")
+        # 3) type de contenu et relation de la nouvelle partie
         ct = files["[Content_Types].xml"].decode("utf8")
         ct = ct.replace("</Types>", '<Override PartName="/xl/featurePropertyBag/featurePropertyBag.xml" '
                         'ContentType="application/vnd.ms-excel.featurepropertybag+xml"/></Types>')
@@ -733,6 +807,7 @@ def _native_checkboxes(xlsx_bytes, sheet_name="VÉRIFIER", col="K"):
                             'Type="http://schemas.microsoft.com/office/2022/11/relationships/FeaturePropertyBag" '
                             'Target="featurePropertyBag/featurePropertyBag.xml"/></Relationships>')
         files["xl/_rels/workbook.xml.rels"] = rels.encode("utf8")
+        # réécriture de l'archive avec les parties modifiées
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             for n in zin.namelist():
@@ -744,8 +819,11 @@ def _native_checkboxes(xlsx_bytes, sheet_name="VÉRIFIER", col="K"):
 
 
 def build_xlsx(data):
-    """data = {"plans": [...], "failed": [...], "notes": [...]} -> octets du fichier .xlsx"""
+    """data = {"plans": [...], "programmes": [...], "failed": [...], "notes": [...]} -> octets du fichier .xlsx
+    (format détaillé en tête de module)."""
     tpl = load_workbook(TEMPLATE)
+    # plans triés par arrondissement (AHU, VSE...), puis par numéro de plan ; même ordre dans toutes les feuilles,
+    # ce qui permet aux feuilles PAVAGE, AJUSTEMENT, Délai... de reprendre PLANAGE ligne à ligne par formule
     plans = sorted(data.get("plans") or [], key=lambda p: (str(p.get("arr") or "~"), int(p.get("plan") or 0)))
     for p in plans:
         p["arr"] = p.get("arr") or ""
@@ -759,7 +837,7 @@ def build_xlsx(data):
     build_minplanage(wb, tpl, plans, info["first"])
     build_signalisation(wb, tpl, plans, info["first"], info["first"])
     build_verifier(wb, plans, data.get("failed"), data.get("notes"))
-    wb.calculation.fullCalcOnLoad = True
+    wb.calculation.fullCalcOnLoad = True     # Excel recalcule toutes les formules à l'ouverture
     out = io.BytesIO()
     wb.save(out)
     return _native_checkboxes(out.getvalue())

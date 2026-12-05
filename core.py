@@ -1,40 +1,78 @@
-"""Logique du service : découpage en tuiles et annotation des plans PDF."""
+"""Cœur du service « plans » : lecture des plans PDF, annotation des services et lecture du DTSI-V.
+
+Vue d'ensemble du traitement d'un plan (un appel n8n par plan) :
+
+  1. /tiles  -> make_tiles()
+     a. Mesure du plan sur ses traits (rendu à 50 dpi) : zone de dessin (à gauche du cartouche, au-dessus de la
+        bande de légende) et encadré « Technique(s) ».
+     b. Plans au format récent (le PDF contient du vrai texte) : les étiquettes des services (« R04 » + « CTR »)
+        et le contenu de l'encadré TECHNIQUE sont lus directement dans le texte (_read_text, _parse_technique).
+        Aucun appel à l'IA n'est nécessaire.
+     c. Plans sans texte (ancien format, dessin vectorisé) : les zones de rue sont repérées par leur couleur
+        de remplissage, puis découpées en tuiles d'image (150 dpi) que Gemini lit dans n8n.
+     d. Image de l'encadré TECHNIQUE (lue par Gemini seulement si le texte n'a pas suffi) et, si le numéro de plan
+        est introuvable dans le texte, image du cartouche.
+
+  2. /annotate -> annotate()
+     a. Classement de chaque étiquette (classify) : type « R_CTR », « P_AJ »... et couleur de la légende.
+     b. Fusion des doublons (dedupe) : même identifiant lu deux fois (tuiles qui se chevauchent).
+     c. Accrochage des cercles sur les symboles (snap_rows) : d'abord sur les symboles vectoriels du PDF
+        (cercles, grilles de puisard) reliés à leur étiquette (_vector_snap), sinon par analyse d'image (_raster_snap).
+     d. Dessin des cercles semi-transparents et de la légende avec décompte, par-dessus la page d'origine.
+
+  3. /dtsi -> dtsi_rows() : lecture déterministe (sans IA) des annexes « Liste des rues » du devis DTSI-V.
+
+Unités : les positions échangées avec n8n sont en pixels d'un rendu à 150 dpi (DPI) de la page telle qu'elle
+s'affiche (rotation /Rotate appliquée) ; pdfplumber donne des points (1 pt = 1/72 po) ; facteur = DPI / 72.
+
+Contrainte d'hébergement : le service tourne sur une instance Render gratuite (512 Mo de mémoire) ; les rendus
+d'image se font donc par morceaux (une région à la fois) et sont libérés dès que possible.
+"""
 import base64, io, json, os, re, subprocess, tempfile
 from collections import Counter
 
-import cv2
+import cv2                        # OpenCV : morphologie, composantes connexes, cercles (analyse d'image)
 import numpy as np
-from PIL import Image
-from pypdf import PdfReader, PdfWriter
-from reportlab.pdfgen import canvas
+from PIL import Image             # images issues de pdftoppm
+from pypdf import PdfReader, PdfWriter         # lecture / fusion des pages PDF
+from reportlab.pdfgen import canvas            # dessin de la couche d'annotation (cercles, légende)
 
-Image.MAX_IMAGE_PIXELS = None
+Image.MAX_IMAGE_PIXELS = None     # les plans A0 à 150 dpi dépassent la limite de sécurité par défaut de Pillow
 
-DPI = 150
-TILE = 1600
-OVERLAP = 200
-STREET_COLORS = [(225, 237, 236), (219, 219, 219)]   # remplissage des chaussées (bleu-gris, puis gris)
-STREET_TOL = 6
+# ---------- paramètres généraux ----------
+DPI = 150                         # résolution de travail : tuiles envoyées à Gemini et coordonnées échangées avec n8n
+TILE = 1600                       # (ancien découpage en grille, conservé pour compatibilité)
+OVERLAP = 200                     # chevauchement entre tuiles voisines (px) : une étiquette coupée sur l'une est entière sur l'autre
+STREET_COLORS = [(225, 237, 236), (219, 219, 219)]   # remplissage des chaussées connu (bleu-gris 532904, gris 532804)
+STREET_TOL = 6                    # tolérance par canal RGB pour reconnaître la couleur de chaussée
 MIN_STREET_RATIO = 0.004          # une tuile est lue si >= 0,4 % de chaussée
-# Zone du plan (fraction de la page): exclut le cartouche à droite et la bande de symboles en bas
+# Zone du plan (fraction de la page) utilisée seulement si elle ne peut pas être mesurée sur les traits :
+# exclut le cartouche à droite et la bande de symboles en bas (valeurs du gabarit 532904, 3456 x 2592 pt)
 ZONE_X1 = 2985 / 3456
 ZONE_Y1 = 2290 / 2592
 DEDUPE_PX = 90                    # même id à moins de 90 px (150 dpi) = même service
-CONF_MIN = 0.80
+CONF_MIN = 0.80                   # sous ce niveau de confiance, la ligne est envoyée dans l'onglet VÉRIFIER
 
+# Couleurs RGB (0 à 1) des cercles d'annotation, désignées par leur nom (le nom est repris dans le classeur)
 COLORS = {
     "bleu clair": (0.35, 0.70, 1.0), "rose": (1.0, 0.45, 0.75), "vert clair": (0.45, 0.90, 0.35),
     "jaune": (1.0, 0.88, 0.0), "bleu foncé": (0.0, 0.15, 0.70), "rouge": (0.90, 0.0, 0.0),
     "vert foncé": (0.0, 0.45, 0.15), "orange": (1.0, 0.55, 0.0), "violet": (0.55, 0.15, 0.80),
     "marron": (0.45, 0.25, 0.10),
 }
+# Nomenclature : type = préfixe de l'identifiant (P = puisard, R = regard, CV = chambre de vanne,
+# BV = bouche à clé de vanne, BG = bouche à clé de gaz) + « _ » + code d'action
+# (AJ = ajuster, CTR = cadre et tampon à remplacer, CGR = cadre et grille à remplacer, BCR / BCG = bouche à clé
+# à remplacer / de gaz, CONT = contourner). Chaque type connu a sa couleur de cercle.
 KNOWN = {
     "P_AJ": "bleu clair", "R_AJ": "rose", "CV_AJ": "rose", "BV_AJ": "vert clair",
     "BG_BCG": "jaune", "P_CGR": "bleu foncé", "R_CTR": "rouge", "CV_CTR": "rouge",
     "BV_BCR": "vert foncé",
 }
+# Codes d'action « divers » (marron) : ils existent dans la nomenclature mais n'ont pas de couleur propre
 DIVERS = {"SCR", "SPR", "SPA", "CRG", "AR", "RAU", "REP", "NS"}
 
+# Légende dessinée sur le plan annoté : (types, couleur, libellé) ; le décompte est ajouté à chaque ligne
 LEGEND = [
     ("P_AJ", "bleu clair", "Puisard à ajuster"),
     ("R_AJ / CV_AJ", "rose", "Regard à ajuster"),
@@ -51,6 +89,7 @@ LEGEND = [
 
 # ---------- rasterisation et tuiles ----------
 def _b64_jpeg(img, quality=88):
+    """Encode une image en JPEG puis en base64 (format attendu par l'API Gemini et transportable en JSON)."""
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "JPEG", quality=quality)
     return base64.b64encode(buf.getvalue()).decode()
@@ -60,6 +99,7 @@ def render(src, td, dpi, crop=None):
     """Rasterise la page 1 (ou seulement une région `crop` = x, y, largeur, hauteur en px) en image RGB.
     Les régions sont rasterisées séparément pour limiter la mémoire (instances gratuites de 512 Mo)."""
     out = os.path.join(td, f"r_{dpi}_{abs(hash(crop))}")
+    # pdftoppm (poppler, installé par le Dockerfile) applique la rotation /Rotate : l'image est la page telle qu'affichée
     cmd = ["pdftoppm", "-r", str(dpi), "-png", "-singlefile"]
     if crop:
         x, y, w, h = crop
@@ -71,7 +111,8 @@ def render(src, td, dpi, crop=None):
     return img.convert("RGB")
 
 
-# encadré « Technique(s) » (fractions de la page)
+# encadré « Technique(s) » : cadre fixe (fractions de la page) du gabarit 532904, dernier recours seulement
+# (le cadre est normalement mesuré sur chaque plan, voir _tech_box_from et _text_info)
 TECH_X0, TECH_X1, TECH_Y0, TECH_Y1 = 0.60, 0.865, 0.68, 0.895
 TILE_W, TILE_H = 2400, 1600       # taille max d'une tuile (px à 150 dpi)
 BAND_PAD = 120                    # marge ajoutée autour de chaque zone de rue
@@ -80,6 +121,8 @@ MIN_BAND_AREA = 96000             # surface minimale d'une zone de rue (px² à 
 
 
 def _spans(a0, a1, size):
+    """Découpe l'intervalle [a0, a1] en morceaux de longueur `size` qui se chevauchent de OVERLAP px.
+    Ex. : _spans(0, 5000, 2400) -> [(0, 2400), (2200, 4600), (4400, 5000)]."""
     starts = [a0]
     while starts[-1] + size < a1:
         starts.append(starts[-1] + size - OVERLAP)
@@ -93,14 +136,16 @@ def make_tiles(pdf_bytes):
       (aucune tuile à faire lire par Gemini).
     - Plans sans texte : zones de rue repérées par leur couleur de remplissage (détectée automatiquement),
       découpées en tuiles qui se chevauchent pour Gemini."""
+    # Dimensions de la page en points, puis en pixels à 150 dpi (repère commun avec n8n et /annotate)
     reader = PdfReader(io.BytesIO(pdf_bytes))
     box = reader.pages[0].mediabox
     w_pt, h_pt = float(box.width), float(box.height)
     if int(reader.pages[0].rotation or 0) % 180 == 90:     # page pivotée (/Rotate 90 ou 270) : le rendu est dans l'autre sens
         w_pt, h_pt = h_pt, w_pt
     W, H = round(w_pt * DPI / 72), round(h_pt * DPI / 72)
-    sc = DPI / DET_DPI
+    sc = DPI / DET_DPI            # facteur pour passer du rendu de repérage (25 dpi) aux pixels à 150 dpi
 
+    # Dossier temporaire : pdftoppm lit le PDF sur disque et y écrit ses images ; tout est effacé en sortie
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "in.pdf")
         with open(src, "wb") as f:
@@ -114,31 +159,39 @@ def make_tiles(pdf_bytes):
             zx1, zy1, zone_src = z[0], z[1], "traits"
         x_lim, y_lim = int(W * zx1), int(H * zy1)
 
+        # Cadre de l'encadré TECHNIQUE, par ordre de préférence :
+        #   « cadre » = mesuré sur les traits ; « texte » = déduit du texte du PDF ; « fixe » = position du gabarit 532904.
+        # La source est renvoyée à n8n, qui signale dans VÉRIFIER toute lecture faite avec un cadre de secours.
         fx0, fy0, fx1, fy1, plan_no, tech_src = _text_info(pdf_bytes)
         found = _tech_box_from(lines) if lines else None
         if found:
             fx0, fy0, fx1, fy1 = found
             tech_src = "cadre"
-        del lines
+        del lines                 # libère les masques d'image (mémoire limitée)
 
         # 2) texte du PDF : étiquettes des services et contenu de l'encadré TECHNIQUE
         text_dets, tech_parsed = [], None
         try:
             text_dets, tech_parsed = _read_text(pdf_bytes, (zx1, zy1), (fx0, fy0, fx1, fy1))
         except Exception:
+            # un PDF au texte illisible ne doit pas bloquer le plan : on retombe sur la lecture par Gemini
             text_dets, tech_parsed = [], None
 
         # 3) plans sans étiquettes lisibles dans le texte : tuiles pour Gemini
         tiles, bands, street = [], [], None
         if not text_dets:
+            # Repérage des zones de rue sur un rendu basse résolution (25 dpi) de la zone de dessin
             det = render(src, td, DET_DPI)
             xl, yl = int(det.width * zx1), int(det.height * zy1)
             arr = np.asarray(det.crop((0, 0, xl, yl)), dtype=np.int16)
             del det
             for rgb in _street_colors(arr):
+                # masque des pixels de la couleur de chaussée ; la fermeture morphologique rebouche les trous
+                # laissés par le texte et les symboles dessinés sur la chaussée
                 ref = np.array(rgb, dtype=np.int16)
                 mask = ((np.abs(arr - ref) <= STREET_TOL).all(axis=2)).astype(np.uint8)
                 mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+                # chaque morceau de chaussée assez grand devient une « bande » (rectangle englobant + marge)
                 n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
                 for i in range(1, n):
                     x, y, w, h, area = (int(v) for v in stats[i])
@@ -146,11 +199,13 @@ def make_tiles(pdf_bytes):
                         continue
                     bands.append((max(0, int(x * sc) - BAND_PAD), max(0, int(y * sc) - BAND_PAD),
                                   min(x_lim, int((x + w) * sc) + BAND_PAD), min(y_lim, int((y + h) * sc) + BAND_PAD)))
-                if bands:
+                if bands:              # première couleur qui donne des zones de rue : on s'arrête là
                     street = [int(v) for v in rgb]
                     break
-            bands.sort(key=lambda b: (b[1], b[0]))
+            bands.sort(key=lambda b: (b[1], b[0]))       # ordre de lecture : de haut en bas, puis de gauche à droite
             for bi, (bx0, by0, bx1, by1) in enumerate(bands):
+                # une bande est rendue à 150 dpi puis découpée en tuiles de 2400 x 1600 px qui se chevauchent ;
+                # x0/y0 permettent à n8n de reconvertir les positions lues par Gemini en coordonnées de page
                 strip = render(src, td, DPI, (bx0, by0, bx1 - bx0, by1 - by0))
                 k = 0
                 for ya, yb in _spans(by0, by1, TILE_H):
@@ -164,12 +219,15 @@ def make_tiles(pdf_bytes):
         # 4) cartouche : seulement si le numéro de plan n'est pas dans le texte du PDF
         cart = None
         if not plan_no:
+            # coin inférieur droit de la page (cartouche des deux gabarits connus), lu par Gemini dans n8n
             cx, cy = int(W * 0.86), int(H * 0.82)
             cart = render(src, td, DPI, (cx, cy, W - cx, int(H * 0.995) - cy))
 
         # 5) image de l'encadré TECHNIQUE (secours Gemini si le texte n'a pas suffi)
         tx0, ty0 = int(W * fx0), int(H * fy0)
         tech = render(src, td, DPI, (tx0, ty0, int(W * fx1) - tx0, int(H * fy1) - ty0))
+    # Réponse JSON de /tiles (consommée par les nœuds « Prepare Gemini requests », « Parse detections »,
+    # « Prepare technique request » et « Parse technique » du sous-workflow n8n)
     return {"page": {"w_pt": w_pt, "h_pt": h_pt, "dpi": DPI, "w_px": W, "h_px": H},
             "zone": {"x1": round(zx1, 4), "y1": round(zy1, 4), "source": zone_src},
             "bands": len(bands), "street_color": street, "tiles": tiles, "plan_no": plan_no,
@@ -184,10 +242,12 @@ def _street_colors(arr):
     dans la zone de dessin (détectée sur le plan), puis les couleurs connues des gabarits."""
     out = []
     try:
+        # pixels clairs (pas blancs) et presque gris : c'est l'aspect des remplissages de chaussée
         mn, mx = arr.min(axis=2), arr.max(axis=2)
         sel = (mn >= 185) & (mx <= 245) & ((mx - mn) <= 25)
         if sel.sum() > 400:
             px = arr[sel]
+            # histogramme des couleurs regroupées par pas de 4 ; on garde la plus fréquente (moyenne exacte du groupe)
             q = (px // 4)
             keys = q[:, 0] * 4096 + q[:, 1] * 64 + q[:, 2]
             vals, counts = np.unique(keys, return_counts=True)
@@ -195,6 +255,7 @@ def _street_colors(arr):
             out.append(tuple(int(v) for v in px[keys == best].mean(axis=0).round()))
     except Exception:
         pass
+    # couleurs connues en secours, sauf si elles sont déjà couvertes par la couleur détectée
     for c in STREET_COLORS:
         if all(max(abs(c[i] - o[i]) for i in range(3)) > STREET_TOL for o in out):
             out.append(c)
@@ -202,11 +263,14 @@ def _street_colors(arr):
 
 
 def _page_lines(src, td):
-    """Traits longs du plan (horizontaux, verticaux) sur un rendu à TECH_DPI."""
+    """Traits longs du plan (horizontaux, verticaux) sur un rendu à TECH_DPI.
+    Renvoie {"ink": encre, "hk": traits horizontaux, "vk": traits verticaux, "W", "H"} (masques 0/1), ou None.
+    Une « ouverture » morphologique avec un élément très allongé (4 % de la page) efface tout ce qui n'est pas
+    un trait continu au moins aussi long : texte, symboles et hachures disparaissent, les cadres restent."""
     try:
         g = np.asarray(render(src, td, TECH_DPI).convert("L"))
         H, W = g.shape
-        ink = (g < 160).astype(np.uint8)
+        ink = (g < 160).astype(np.uint8)          # 1 = pixel foncé (encre)
         hk = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(W * 0.04))), np.uint8))
         vk = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((max(5, int(H * 0.04)), 1), np.uint8))
         return {"ink": ink, "hk": hk, "vk": vk, "W": W, "H": H}
@@ -219,6 +283,7 @@ def _drawing_zone(L):
     et au-dessus du trait horizontal qui borde la bande de légende (presque toute la largeur, dans le quart bas).
     Renvoie (x1, y1) en fractions de page, ou None."""
     W, H = L["W"], L["H"]
+    # bord gauche du cartouche : trait vertical d'au moins 85 % de la hauteur, dans les 30 % de droite
     n, _, st, _ = cv2.connectedComponentsWithStats(L["vk"], connectivity=8)
     xs = [int(st[i][0]) for i in range(1, n) if st[i][3] >= 0.85 * H and st[i][0] > 0.7 * W]
     n, _, st, _ = cv2.connectedComponentsWithStats(L["hk"], connectivity=8)
@@ -231,7 +296,7 @@ def _drawing_zone(L):
           and st[i][0] + st[i][2] >= xc - 0.03 * W]
     x1 = xc / W
     y1 = (min(ys) / H) if ys else ZONE_Y1
-    if not (0.7 <= x1 <= 0.95 and 0.75 <= y1 <= 0.98):
+    if not (0.7 <= x1 <= 0.95 and 0.75 <= y1 <= 0.98):     # valeur aberrante : on garde la zone fixe
         return None
     return (x1, y1)
 
@@ -247,23 +312,28 @@ def _tech_box_from(L):
     try:
         H, W = L["H"], L["W"]
         ink = L["ink"]
+        # Les traits épaissis découpent la page en « cases » : chaque composante connexe du fond est une case
         lines = cv2.dilate(L["hk"] | L["vk"], np.ones((3, 3), np.uint8))
         n, _, st, _ = cv2.connectedComponentsWithStats(1 - lines, connectivity=4)
         cells = []
         for i in range(1, n):
             x, y, w, h, a = (int(v) for v in st[i])
+            # seulement le quart inférieur droit, et des cases à peu près rectangulaires (surface >= 60 % du cadre)
             if x < 0.4 * W or y < 0.4 * H or a < 0.6 * w * h:
                 continue
             cells.append((x, y, x + w, y + h))
+        # cases de la taille d'un encadré de texte (10 à 45 % de la largeur, 5 à 30 % de la hauteur)
         big = [c for c in cells if 0.10 * W < c[2] - c[0] < 0.45 * W and 0.05 * H < c[3] - c[1] < 0.30 * H]
         tol = max(4, int(0.006 * H))
 
         def has_label(c):
+            """Vrai si une case étroite (titre vertical « Technique(s) ») touche la case c à gauche, même hauteur."""
             return any(0 < c[0] - d[2] < 12 and (d[2] - d[0]) < 0.05 * W and abs(d[1] - c[1]) <= tol
                        and abs(d[3] - c[3]) <= tol for d in cells)
 
         cand = [c for c in big if has_label(c)]
         if not cand:
+            # pas de colonne titre : grande case hors cartouche et hors bande de légende
             cand = [c for c in big if c[2] < 0.9 * W and c[3] < 0.93 * H]
         if not cand:
             return None
@@ -309,10 +379,12 @@ def _text_info(pdf_bytes):
                 m = [x.group(0) for x in m if x]
                 if m:
                     plan_no = Counter(m).most_common(1)[0][0]
+            # titre « TECHNIQUE DE RÉHABILITATION... » dans la moitié basse droite de la page
             t = [w for w in words if w["text"].upper().startswith("TECHNIQUE") and w["top"] > 0.5 * H and w["x0"] > 0.4 * W]
             if t:
                 t = t[0]
                 cy = (t["top"] + t["bottom"]) / 2
+                # traits verticaux du PDF qui traversent la ligne du titre : bords gauche et droit de l'encadré
                 vs = [e for e in p.vertical_edges if e["top"] <= cy <= e["bottom"] and e["height"] > 0.03 * H]
                 left = [e for e in vs if e["x0"] < t["x0"] and e["x0"] > t["x0"] - 0.1 * W]
                 right = [e for e in vs if e["x0"] > t["x1"] + 0.05 * W]
@@ -345,9 +417,10 @@ def _text_info(pdf_bytes):
 
 
 # ---------- lecture directe du texte du PDF (plans au format récent) ----------
+# Identifiant de service : P01, R04, CV03, BV07, BG01, PR02... éventuellement suivi de « /CTR » collé
 LBL_ID = re.compile(r"^((?:P|R|CV|BV|BG|PR)\d{1,3})(?:/([A-Z]{2,4})\.?)?/?$")
 LBL_CODE = re.compile(r"^/?([A-Z]{2,4})((?:\+[A-Z]{2,4})*)\.?$")   # « AJ », « CTR », « AJ+REP », « CONT+REP »
-CONT_ID = re.compile(r"^[A-Z]{1,6}\.?$")
+CONT_ID = re.compile(r"^[A-Z]{1,6}\.?$")            # ouvrage écrit après « CONT. » sur la même ligne (ex. « CONT. HQ »)
 OBJ_ID = re.compile(r"^[A-Z]{1,4}\d{1,3}$")          # ouvrage nommé au-dessus d'un « CONT » (ex. HQ02)
 
 
@@ -359,6 +432,7 @@ def _words(chars):
         m = c.get("matrix") or (1, 0, 0, 1)
         return c.get("upright", True) and abs(m[1]) <= abs(m[0]) * 0.2
 
+    # 1) regroupement en lignes : caractères triés de haut en bas
     cs = sorted((c for c in chars if straight(c) and c["text"].strip()), key=lambda c: c["top"])
     lines = []
     for c in cs:
@@ -368,6 +442,8 @@ def _words(chars):
             lines[-1][0] = c["top"]
         else:
             lines.append([c["top"], [c]])
+    # 2) dans chaque ligne, de gauche à droite : un caractère prolonge le mot courant s'il le suit de près
+    #    (écart < 1/4 de la taille de police), à la même hauteur et dans la même taille de police
     words = []
     for _, lc in lines:
         cur = None
@@ -392,10 +468,10 @@ def _read_text(pdf_bytes, zone, tbox, dpi=DPI):
     situées dans la zone de dessin, et le contenu de l'encadré TECHNIQUE.
     Renvoie (détections au format Gemini, encadré TECHNIQUE décodé ou None). Plans sans texte : ([], None)."""
     import pdfplumber
-    k = dpi / 72.0
+    k = dpi / 72.0                # points -> pixels à 150 dpi
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        p = pdf.pages[0]
-        if len(p.chars) < 200:
+        p = pdf.pages[0]          # pdfplumber donne les coordonnées de la page affichée (rotation appliquée)
+        if len(p.chars) < 200:    # plan vectorisé (ancien format) : pas de texte exploitable
             return [], None
         Wp, Hp = float(p.width), float(p.height)
         words = _words(p.chars)
@@ -403,14 +479,16 @@ def _read_text(pdf_bytes, zone, tbox, dpi=DPI):
     tx0, ty0, tx1, ty1 = tbox[0] * Wp, tbox[1] * Hp, tbox[2] * Wp, tbox[3] * Hp
 
     def inside_zone(w):
+        """Mot dans la zone de dessin et hors de l'encadré TECHNIQUE (la légende du cartouche est ainsi ignorée)."""
         cx, cy = (w["x0"] + w["x1"]) / 2, (w["top"] + w["bottom"]) / 2
         in_tech = tx0 <= cx <= tx1 and ty0 <= cy <= ty1
         return cx < x_lim and cy < y_lim and not in_tech
 
     zw = [w for w in words if inside_zone(w)]
-    used = set()
+    used = set()                  # indices des mots déjà rattachés à une étiquette (un mot ne sert qu'une fois)
 
     def code_near(i, w):
+        """Cherche le code d'action de l'identifiant zw[i] ; renvoie (indice du mot, code) ou (None, "")."""
         cx = (w["x0"] + w["x1"]) / 2
         # même ligne, à droite : « R04 / CTR »
         right = sorted((j for j, o in enumerate(zw) if j not in used and j != i and abs(o["top"] - w["top"]) < 3
@@ -435,6 +513,9 @@ def _read_text(pdf_bytes, zone, tbox, dpi=DPI):
     dets = []
 
     def add(ident, code, ws):
+        """Ajoute une détection au format attendu par n8n et /annotate.
+        La position (x_px, y_px) est le centre de l'étiquette ; lx/ly aussi : /annotate accroche ensuite
+        le cercle sur le symbole voisin. La confiance est 1 si le code a été trouvé, 0,5 sinon (-> VÉRIFIER)."""
         extra = ""
         if "+" in code:                     # « AJ+REP » : action principale AJ, complément noté
             code, extra = code.split("+", 1)[0], code.split("+", 1)[1]
@@ -448,6 +529,7 @@ def _read_text(pdf_bytes, zone, tbox, dpi=DPI):
                      "note": "" if code else "code d'action non trouvé à côté de l'identifiant",
                      "extra": extra, "src": "texte"})
 
+    # Étiquettes de services : chaque identifiant reconnu, avec le code collé, à droite ou dessous
     for i, w in enumerate(zw):
         m = LBL_ID.match(w["text"])
         if not m or i in used:
@@ -460,7 +542,8 @@ def _read_text(pdf_bytes, zone, tbox, dpi=DPI):
                 used.add(j)
                 ws.append(zw[j])
         add(m.group(1), code, ws)
-    # contournements : « CONT. HQ » (le mot qui suit CONT. désigne l'ouvrage)
+    # contournements restés seuls : « CONT. HQ » (le mot qui suit CONT. désigne l'ouvrage)
+    # ou « HQ02 » écrit au-dessus de « CONT » (gabarit 530805)
     for i, w in enumerate(zw):
         if i in used or not re.fullmatch(r"CONT\.?(?:\+[A-Z]{2,4})*", w["text"]):
             continue
@@ -483,7 +566,7 @@ def _read_text(pdf_bytes, zone, tbox, dpi=DPI):
             ident = zw[nxt[0]]["text"].rstrip(".")
         add(ident, "CONT", ws)
 
-    # encadré TECHNIQUE
+    # encadré TECHNIQUE : tous les mots (de toute la page) dont le centre est dans le cadre
     tw = [w for w in words if tx0 <= (w["x0"] + w["x1"]) / 2 <= tx1 and ty0 <= (w["top"] + w["bottom"]) / 2 <= ty1]
     tech = _parse_technique(tw)
     return dets, tech
@@ -494,6 +577,8 @@ def _parse_technique(tw):
     Renvoie le même format que la lecture Gemini, ou None si le texte ne suffit pas."""
     if not tw:
         return None
+    # 1) reconstitution des lignes de texte, puis des « items » : chaque item commence par un tiret
+    #    (« - PLANAGE ... ») et se poursuit sur les lignes suivantes jusqu'au prochain tiret
     lines = []
     for w in sorted(tw, key=lambda w: (round(w["top"]), w["x0"])):
         if lines and abs(lines[-1][0] - w["top"]) < 3:
@@ -508,6 +593,9 @@ def _parse_technique(tw):
         else:
             items[-1] += " " + txt
     up = [re.sub(r"\s+", " ", it.upper()) for it in items]
+    # 2) recherche des informations dans chaque item (le libellé exact varie d'un devis à l'autre) :
+    #    « PLANAGE ... SUR UNE ÉPAISSEUR DE 70 mm », « PRÉPARATION DES SOLS » (PCPR+), « PIERRE CONCASSÉE ... 100 mm »,
+    #    « MISE EN PLACE D'UNE COUCHE DE SURFACE ... 50 mm ... TYPE ESG-10, 3B, 2, PG 64H-28 ... 20 % DE GBR »
     planage_mm, prep, pierre, layers, gbr = None, False, None, [], None
     for it in up:
         if re.search(r"PR[ÉE]PARATION DES SOLS", it):
@@ -531,14 +619,17 @@ def _parse_technique(tw):
             pg = re.search(r"PG ?(\d+) ?([A-Z]) ?-? ?(\d+) ?([A-Z]?)\b", it)
             g = re.search(r"(\d+) ?% DE GBR", it)
             if mm and typ:
+                # format du classeur : « ESG-10 PG64H-28 » (type d'enrobé + grade de bitume, sans la classe granulaire)
                 mix = typ.group(1) + (f" PG{pg.group(1)}{pg.group(2)}-{pg.group(3)}{pg.group(4)}" if pg else "")
                 layers.append({"role": role, "mix": mix, "mm": int(mm.group(1))})
                 if g:
                     gbr = max(gbr or 0, int(g.group(1)) / 100)
+    # 3) résultat : il faut au moins une couche et une épaisseur de planage (ou de démolition), sinon Gemini prend le relais
     if not layers:
         return None
     planage = []
     if prep:
+        # PCPR+ : pas de planage mais une démolition = pierre + toutes les couches d'enrobé
         tot = (pierre or 0) + sum(l["mm"] for l in layers)
         if not pierre:
             return None          # épaisseur de pierre introuvable : on laisse Gemini lire l'image
@@ -552,20 +643,26 @@ def _parse_technique(tw):
 
 # ---------- classification ----------
 def norm_id(s):
+    """Identifiant normalisé : majuscules, lettres et chiffres seulement (« r-04 » -> « R04 »)."""
     return re.sub(r"[^A-Z0-9]", "", str(s or "").upper())
 
 
 def norm_code(s):
+    """Code d'action normalisé : majuscules, sans ponctuation (« CONT. » -> « CONT », « +REP. » -> « REP »)."""
     c = re.sub(r"[^A-Z+]", "", str(s or "").upper())
     return c.replace("+", "")
 
 
 def prefix_of(i):
+    """Préfixe alphabétique de l'identifiant (« BV07 » -> « BV ») = famille de service."""
     m = re.match(r"([A-Z]+)", i)
     return m.group(1) if m else ""
 
 
 def classify(ident, code):
+    """Type et couleur d'une étiquette, selon la nomenclature (KNOWN, DIVERS, LEGEND).
+    Exemples : (« R04 », « CTR ») -> (« R_CTR », rouge) ; (« HQ02 », « CONT ») -> (« HQ_CONT », orange) ;
+    (« P01 », « BET ») -> (« P_BET », violet = nomenclature inconnue, la ligne part dans VÉRIFIER)."""
     p, c = prefix_of(ident), norm_code(code)
     if c == "CONT":                      # « / CONT » sans préfixe lisible : service à contourner quand même
         return (f"{p}_CONT" if p else "CONT"), "orange"
@@ -575,7 +672,7 @@ def classify(ident, code):
         return f"{p}_{c}", "marron"
     if c == "CONT":
         return f"{p}_CONT", "orange"
-    if c == "PR":
+    if c == "PR":                        # « PR » (puisard à remplacer) est un synonyme de CGR
         c = "CGR"
     if c == "BCG" and p == "BG":
         return "BG_BCG", "jaune"
@@ -584,6 +681,10 @@ def classify(ident, code):
 
 
 def dedupe(dets, dpi=DPI):
+    """Fusionne les détections d'un même service lues plusieurs fois (tuiles Gemini qui se chevauchent).
+    Deux détections sont fusionnées si elles ont le même identifiant et sont à moins de DEDUPE_PX px :
+    la position devient la moyenne ; si les codes diffèrent, la confiance tombe à 0,5 (-> VÉRIFIER).
+    Un identifiant encore présent à deux endroits éloignés après fusion est signalé (confiance 0,6)."""
     thr = DEDUPE_PX * dpi / 150
     groups = []
     for d in dets:
@@ -620,6 +721,10 @@ def dedupe(dets, dpi=DPI):
 
 
 # ---------- ajustement des cercles sur les vrais symboles ----------
+# Gemini ou le texte donnent la position de l'étiquette ; le cercle doit être dessiné sur le symbole du service
+# (cercle du regard, grille du puisard...), souvent à quelques millimètres de l'étiquette.
+# Deux méthodes : vectorielle (_vector_snap, symboles dessinés dans le PDF) puis, à défaut, analyse d'image
+# (_raster_snap : contours et cercles détectés sur un rendu à 150 dpi autour du point).
 SNAP_R = 190          # rayon de recherche autour de la position lue (px à 150 dpi)
 SNAP_MAX = 120        # décalage maximal accepté entre la position lue et le symbole
 SNAP_FLAG = 120       # au-delà, la ligne est signalée dans VÉRIFIER
@@ -662,6 +767,8 @@ def _candidates_in_region(g, street, x0, y0, centers):
         reg = street[max(y - 6, 0):y + h + 6, max(x - 6, 0):x + w + 6]
         return reg.size > 0 and float(reg.mean()) >= 0.25
 
+    # 1) symboles fermés : contours extérieurs qui contiennent au moins un trou (anneau du regard, etc.),
+    #    de 17 à 44 px, presque carrés, à trait fin, posés sur la chaussée
     mask = cv2.dilate((g < 200).astype(np.uint8), np.ones((3, 3), np.uint8))   # traits fins des symboles
     cnts, hier = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     out = []
@@ -677,6 +784,7 @@ def _candidates_in_region(g, street, x0, y0, centers):
             continue
         out.append((x0 + x + w / 2.0, y0 + y + h / 2.0, max(w, h)))
 
+    # 2) cercles détectés par la transformée de Hough, autour de chaque position lue
     for (cx, cy) in centers:
         # fenêtre de 130 px de rayon autour du point: la détection de cercles y est plus fiable
         wx0, wy0 = max(0, int(cx - x0) - 130), max(0, int(cy - y0) - 130)
@@ -729,7 +837,7 @@ def _candidates_in_region(g, street, x0, y0, centers):
 
 
 def _street_mask(img):
-    """Masque des pixels de chaussée (toutes les couleurs de remplissage connues)."""
+    """Masque des pixels de chaussée (toutes les couleurs de remplissage connues, tolérance un peu plus large)."""
     a = np.array(img).astype(np.int16)
     m = np.zeros(a.shape[:2], dtype=bool)
     for rgb in STREET_COLORS:
@@ -750,7 +858,9 @@ REGION_MAX_AREA = 800_000    # surface maximale (px) d'une région rasterisée d
 
 
 def _regions(points):
-    """Regroupe les points voisins en régions rectangulaires (rayon SNAP_R de marge, surface bornée)."""
+    """Regroupe les points voisins en régions rectangulaires (rayon SNAP_R de marge, surface bornée).
+    Rendre une région par groupe de points évite de rendre la page entière à 150 dpi (mémoire limitée)
+    tout en évitant de rendre la même zone plusieurs fois."""
     clusters = []
     for p in sorted(points):
         placed = False
@@ -769,7 +879,10 @@ def _regions(points):
 
 
 def _hungarian(cost):
-    """Affectation optimale (rows <= cols), coût total minimal. Renvoie, pour chaque ligne, l'indice de colonne."""
+    """Affectation optimale (rows <= cols), coût total minimal. Renvoie, pour chaque ligne, l'indice de colonne.
+    Algorithme hongrois (Kuhn-Munkres) en O(n²·m) : chaque étiquette reçoit un symbole différent, de sorte
+    que la somme des distances étiquette-symbole soit la plus petite possible. Cela évite que deux étiquettes
+    voisines se disputent le même symbole quand chacune prend simplement le plus proche."""
     n, m = len(cost), len(cost[0])
     INF = float("inf")
     u, v, p, way = [0.0] * (n + 1), [0.0] * (m + 1), [0] * (m + 1), [0] * (m + 1)
@@ -811,6 +924,7 @@ def _hungarian(cost):
 
 
 def _fits(r, c):
+    """Vrai si le symbole candidat c (cx, cy, taille en px) a une taille compatible avec le type de la ligne r."""
     # les bouches à clé sont petites (~19 px), regards et puisards plus grands (~28 px)
     if r["type"].startswith(("BV", "BG")):
         return c[2] <= 23
@@ -829,6 +943,7 @@ def assign_symbols(rows, cands):
     n, m = len(rows), len(cands)
     if n == 0 or m == 0:
         return {}
+    # matrice carrée (lignes fictives à coût BIG) ; BIG = association interdite (trop loin ou mauvaise taille)
     size = max(n, m)
     cost = [[BIG] * size for _ in range(size)]
     for i, r in enumerate(rows):
@@ -855,15 +970,17 @@ def assign_symbols(rows, cands):
 
 
 VEC_LABEL_MAX = 90    # distance maximale (px à 150 dpi) entre l'étiquette imprimée et son symbole vectoriel
-ID_RE = re.compile(r"^(P|R|CV|BV|BG|PR)\d{1,3}$")
+ID_RE = re.compile(r"^(P|R|CV|BV|BG|PR)\d{1,3}$")   # identifiants de services cherchés dans le texte du PDF
 
 
 def _grilles(lines):
     """Petits symboles faits de traits courts serrés (grille de puisard hachurée) : (cx, cy, taille) en pt."""
+    # traits courts (<= 9 pt) : barreaux et contour de la grille ; les traits longs (bordures, cotes) sont ignorés
     segs = [l for l in lines if max(l["x1"] - l["x0"], l["bottom"] - l["top"]) <= 9]
     n = len(segs)
-    if n == 0 or n > 20000:
+    if n == 0 or n > 20000:       # garde-fou : plan saturé de petits traits (hachures de terrain)
         return []
+    # union-find : deux traits dont les rectangles englobants se touchent (à 1,5 pt près) font partie du même symbole
     parent = list(range(n))
 
     def find(a):
@@ -872,6 +989,7 @@ def _grilles(lines):
             a = parent[a]
         return a
 
+    # balayage de gauche à droite : on ne compare que les traits qui peuvent encore se toucher horizontalement
     order = sorted(range(n), key=lambda i: segs[i]["x0"])
     for ai, a in enumerate(order):
         A = segs[a]
@@ -886,6 +1004,7 @@ def _grilles(lines):
     groups = {}
     for i in range(n):
         groups.setdefault(find(i), []).append(segs[i])
+    # un symbole = au moins 4 traits, de 3 à 16 pt de côté (la grille du gabarit 530805 fait environ 8 x 4 pt)
     out = []
     for g in groups.values():
         if len(g) < 4:
@@ -899,15 +1018,17 @@ def _grilles(lines):
 
 
 def _vector_snap(pdf_bytes, rows, dpi=DPI):
-    """Plans avec texte réel (gabarit 2025) : l'étiquette est lue dans le texte du PDF et le symbole est le petit
-    cercle vectoriel le plus proche. Renvoie l'ensemble des indices de lignes placées."""
+    """Plans avec texte réel (gabarits récents) : l'étiquette est lue dans le texte du PDF et le symbole est le petit
+    cercle vectoriel le plus proche (ou la grille de puisard pour une étiquette « P »).
+    Modifie x_px / y_px des lignes placées et renvoie l'ensemble de leurs indices."""
     import pdfplumber
     k = dpi / 72.0
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         p = pdf.pages[0]
         if len(p.chars) < 200:
             return set()
-        words = [w for w in _words(p.chars) if ID_RE.match(w["text"])]
+        words = [w for w in _words(p.chars) if ID_RE.match(w["text"])]   # étiquettes imprimées
+        # symboles candidats : petites courbes presque rondes (cercles des regards, vannes, puisards)
         circles = []
         filled = [((c["x0"] + c["x1"]) / 2, (c["top"] + c["bottom"]) / 2) for c in p.curves
                   if c.get("fill") and c["width"] < 6]
@@ -929,6 +1050,7 @@ def _vector_snap(pdf_bytes, rows, dpi=DPI):
                 circles.append((cx, cy, g[2]))
     if not words or not circles:
         return set()
+    # position de référence d'une étiquette : milieu de son bas (le symbole est en général juste à côté)
     labels = [(w["text"], (w["x0"] + w["x1"]) / 2 * k, w["bottom"] * k) for w in words]
 
     # 1) chaque ligne lue par Gemini -> étiquette imprimée de même identifiant la plus proche
@@ -981,7 +1103,9 @@ def _vector_snap(pdf_bytes, rows, dpi=DPI):
 
 
 def snap_rows(pdf_bytes, rows, dpi=DPI):
-    """Accroche chaque position lue au symbole correspondant sur le plan."""
+    """Accroche chaque position lue au symbole correspondant sur le plan.
+    Méthode vectorielle d'abord (exacte quand le PDF contient le texte et les symboles), puis analyse d'image
+    pour les lignes restantes ou pour les plans sans texte."""
     try:
         done = _vector_snap(pdf_bytes, rows, dpi)
     except Exception:
@@ -1003,6 +1127,7 @@ def _raster_snap(pdf_bytes, rows, dpi=DPI):
         src = os.path.join(td, "plan.pdf")
         with open(src, "wb") as f:
             f.write(pdf_bytes)
+        # symboles candidats autour de toutes les positions lues, région par région
         cands = []
         for reg in _regions([(r["x_px"], r["y_px"]) for r in rows]):
             x0, y0 = max(0, int(reg["x0"])), max(0, int(reg["y0"]))
@@ -1014,6 +1139,7 @@ def _raster_snap(pdf_bytes, rows, dpi=DPI):
             for c in _candidates_in_region(g, street, x0, y0, reg["pts"]):
                 if all((c[0] - e[0]) ** 2 + (c[1] - e[1]) ** 2 > 12 ** 2 for e in cands):
                     cands.append(c)
+    # affectation un pour un ; une ligne sans symbole garde sa position et part dans VÉRIFIER
     match = assign_symbols(rows, cands)
     for i, r in enumerate(rows):
         if i in match:
@@ -1029,16 +1155,22 @@ def _raster_snap(pdf_bytes, rows, dpi=DPI):
 
 # ---------- annotation ----------
 def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
+    """Annote le plan : un cercle semi-transparent (50 %) de la couleur du type sur chaque service, et une légende
+    avec le décompte par type en haut de la feuille.
+    detections : [{id, code, x_px, y_px, conf, note, lx, ly}] (positions en px à `dpi`, voir make_tiles).
+    Renvoie {"pdf_b64": PDF annoté en base64, "counts": {type: nombre}, "rows": toutes les lignes,
+    "verify": lignes à vérifier (raison non vide)}."""
     reader = PdfReader(io.BytesIO(pdf_bytes))
     page = reader.pages[0]
     if int(page.rotation or 0) % 360:      # page pivotée : on applique la rotation au contenu pour que les cercles s'alignent
         page.transfer_rotation_to_content()
     llx, lly = float(page.mediabox.left), float(page.mediabox.bottom)
     PW, PH = float(page.mediabox.width), float(page.mediabox.height)
-    s = PW / 3456.0
-    D = diameter * s
-    k = 72.0 / dpi
+    s = PW / 3456.0               # échelle relative au gabarit de référence (3456 pt de large) : cercles et légende
+    D = diameter * s              # diamètre des cercles en points
+    k = 72.0 / dpi                # pixels -> points
 
+    # 1) une ligne par service : type, couleur, raisons de douter (confiance, nomenclature inconnue, doublons)
     rows = []
     for g in dedupe(detections, dpi):
         if str(g["id"]).upper().startswith("REHAB"):      # repères de réhabilitation, pas des services
@@ -1054,11 +1186,14 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
                      "conf": round(g["conf"], 2), "raisons": "; ".join(reasons),
                      "lx": g.get("lx"), "ly": g.get("ly")})
 
+    # 2) cercles accrochés sur les symboles
     try:
         rows = snap_rows(pdf_bytes, rows, dpi)
     except Exception as e:   # l'ajustement ne doit jamais empêcher l'annotation
         for r in rows:
             r["raisons"] = (r["raisons"] + "; " if r["raisons"] else "") + "ajustement impossible"
+    # 3) couche d'annotation dessinée avec reportlab, à la taille exacte de la page ; elle sera superposée
+    #    à la page d'origine (origine y en bas pour le PDF, en haut pour les pixels : d'où PH - y)
     buf = io.BytesIO()
     cv = canvas.Canvas(buf, pagesize=(PW + llx, PH + lly))
     cv.translate(llx, lly)
@@ -1075,6 +1210,7 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
     cv.setFont("Helvetica-Bold", 22 * s)
     cv.drawString(x0, PH - 38 * s, "LÉGENDE DES ANNOTATIONS (cercles à 50 % de transparence)")
     def _n_for(lab):
+        """Nombre de cercles dessinés pour une ligne de la légende (affiché à côté du libellé)."""
         if lab == "Autre":
             return sum(1 for r in rows if r["couleur"] == "violet")
         if lab == "Divers":
@@ -1096,6 +1232,7 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
         cv.setFont("Helvetica-Bold", 17 * s)
         cv.drawString(x + D + 8 * s, y + 2 * s, lab)
         cv.setFont("Helvetica", 12 * s)
+        # description sur deux lignes au plus (coupure vers 26 caractères)
         l1, l2 = "", ""
         for wd in desc.split():
             if len(l1) + len(wd) < 26:
@@ -1108,6 +1245,7 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
     cv.save()
     buf.seek(0)
 
+    # 4) superposition de la couche d'annotation sur la page d'origine (le dessin du plan n'est pas modifié)
     out = io.BytesIO()
     w = PdfWriter()
     wpage = w.add_page(page)  # la page doit appartenir à un writer (pypdf >= 7)
@@ -1122,7 +1260,8 @@ def annotate(pdf_bytes, detections, dpi=DPI, diameter=28.0):
 
 # ---------- annexes du DTSI-V ----------
 def dtsi_pages(pdf_bytes, dpi=110, max_pages=8):
-    """Repère les pages des tableaux d'annexes (V1 = PCPR, V2 = PCPR+) et les rend en images pour la lecture."""
+    """Repère les pages des tableaux d'annexes et les rend en images.
+    Ancienne méthode (lecture des images par Gemini), remplacée par dtsi_rows ; conservée pour dépannage."""
     out = []
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "dtsi.pdf")
@@ -1154,6 +1293,7 @@ def dtsi_pages(pdf_bytes, dpi=110, max_pages=8):
 # Lecture déterministe des tableaux d'annexes V1/V2 du DTSI-V (texte + traits du tableau)
 # ---------------------------------------------------------------------------
 def _dedupe(vals, tol=1.5):
+    """Valeurs triées sans quasi-doublons (deux traits à moins de `tol` pt sont le même trait)."""
     out = []
     for v in sorted(vals):
         if not out or v - out[-1] > tol:
@@ -1162,12 +1302,22 @@ def _dedupe(vals, tol=1.5):
 
 
 def parse_annex_page(page):
-    """Extrait les lignes d'un tableau d'annexe (une par numéro de plan) à partir des mots et des traits du tableau."""
+    """Extrait les lignes d'un tableau d'annexe (une par numéro de plan) à partir des mots et des traits du tableau.
+
+    Principe :
+      1. chaque numéro « PL-VO-nnn » marque une ligne du tableau ;
+      2. l'en-tête (au-dessus de la première ligne) donne la position des colonnes : « ARR. », « Rue », « De », « À »,
+         « VTM », « Limite » (ou « GBR ») et « Type » (type d'intervention) ;
+      3. la bande verticale de chaque ligne est délimitée par les traits horizontaux du tableau, ou à défaut
+         à mi-chemin entre deux numéros de plan ;
+      4. chaque mot de la bande est rangé dans sa colonne (traits verticaux du tableau, sinon en-tête le plus proche).
+    Renvoie [{plan, arr, rue, de, a, vtm, limite_gbr, type}]."""
     from bisect import bisect_right
     words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
     for w in words:
         w["cx"] = (w["x0"] + w["x1"]) / 2
         w["cy"] = (w["top"] + w["bottom"]) / 2
+    # 1) numéros de plan, de haut en bas ; abscisse médiane = colonne « Plan »
     plans = sorted((w for w in words if re.fullmatch(r"PL-VO-\d+", w["text"])), key=lambda w: w["cy"])
     if not plans:
         return []
@@ -1177,6 +1327,7 @@ def parse_annex_page(page):
     if not arr_words:
         return []
     arr_top = min(w["top"] for w in arr_words)
+    # 2) bas de l'en-tête : dernier trait horizontal « pleine largeur de la colonne Plan » au-dessus de la 1re ligne
     hedges = page.horizontal_edges
     vedges = page.vertical_edges
     from collections import Counter
@@ -1194,6 +1345,7 @@ def parse_annex_page(page):
     head = [w for w in words if w["cy"] < head_bottom]
 
     def hc(txt):
+        """Abscisse du mot d'en-tête `txt` (centre de la colonne), ou None."""
         c = [w for w in head if w["text"] == txt]
         return c[0]["cx"] if c else None
 
@@ -1207,6 +1359,7 @@ def parse_annex_page(page):
     type_x = hc("Type")  # colonne « Type d'intervention »
 
     def row_edges(x):
+        """Ordonnées des traits horizontaux qui traversent la colonne d'abscisse x (séparations des lignes)."""
         from collections import Counter
         cand = [e for e in hedges if e["x0"] - 1 <= x <= e["x1"] + 1 and (e["x1"] - e["x0"]) > 5 and e["top"] > head_bottom - 1]
         if not cand:
@@ -1219,6 +1372,7 @@ def parse_annex_page(page):
     arr_edges = row_edges(cols["arr"])
 
     def interval(edges, y, default_lo, default_hi):
+        """Traits juste au-dessus et juste au-dessous de y (bornes de la cellule qui contient y)."""
         lo = max([e for e in edges if e <= y], default=None)
         hi = min([e for e in edges if e > y], default=None)
         return (default_lo if lo is None else lo), (default_hi if hi is None else hi)
@@ -1239,6 +1393,7 @@ def parse_annex_page(page):
             lo, hi = lo_e, hi_e
         else:
             lo, hi = lo_m, hi_m
+        # 4) colonnes de la ligne : traits verticaux qui la traversent entièrement ; sinon en-tête le plus proche
         xs = _dedupe([e["x0"] for e in vedges if e["top"] <= lo + 2 and e["bottom"] >= hi - 2], tol=8)
         if len(xs) >= 3:
             def col_of(x):
@@ -1252,6 +1407,8 @@ def parse_annex_page(page):
         vtm = False
         gbr = None
         typ = None
+        # mots de la ligne, dans l'ordre de lecture : chaque mot est soit le type d'intervention (chiffre),
+        # soit un VTM requis, soit la limite de GBR (nombre), soit du texte de la rue / De / À
         for w in sorted(band, key=lambda w: (round(w["top"]), w["x0"])):
             t = w["text"]
             if type_x is not None and re.fullmatch(r"\d", t):
@@ -1274,11 +1431,13 @@ def parse_annex_page(page):
             for k in txt:
                 if (idx[k] == c) if len(xs) >= 3 else (k == c):
                     txt[k].append(t)
+        # arrondissement : cellule souvent fusionnée sur plusieurs lignes, d'où des bornes propres à sa colonne
         alo, ahi = interval(arr_edges, p["cy"], lo, hi)
         arr = " ".join(w["text"] for w in sorted(words, key=lambda w: (round(w["top"]), w["x0"]))
                        if alo - 0.5 <= w["cy"] <= ahi + 0.5 and w["bottom"] >= head_bottom and col_of(w["cx"]) == idx["arr"]
                        if len(xs) >= 3) if len(xs) >= 3 else ""
         def _j(parts):
+            """Recolle les mots coupés en fin de ligne de cellule (« Jeanne- Mance » -> « Jeanne-Mance »)."""
             return re.sub(r"-\s+(?=\S)", "-", " ".join(parts))
 
         rows.append({"plan": p["text"], "arr": arr, "rue": _j(txt["rue"]), "de": _j(txt["de"]),
@@ -1292,6 +1451,7 @@ def parse_annex_page(page):
             for r, p in zip(rows, plans):
                 if not r["arr"]:
                     r["arr"] = min(aw, key=lambda w: abs(w["cy"] - p["cy"]))["text"]
+    # cellules fusionnées : une ligne sans arrondissement prend celui de la ligne précédente, puis de la suivante
     last = ""
     for r in rows:
         if r["arr"]:
@@ -1308,17 +1468,23 @@ def parse_annex_page(page):
 
 
 def dtsi_rows(pdf_bytes):
-    """Lit les annexes V1/V2 du DTSI-V sans IA : renvoie une ligne par numéro de plan, avec l'annexe d'origine."""
+    """Lit les annexes « Liste des rues » du DTSI-V sans IA : une ligne par numéro de plan, avec l'annexe d'origine
+    et le programme de travaux (PCPR, PCPR+...).
+    Renvoie {"rows": [...], "n_pages", "programmes": programmes du devis, "types": {type d'intervention: programme}}."""
     import pdfplumber
     out = []
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "dtsi.pdf")
         with open(src, "wb") as f:
             f.write(pdf_bytes)
+        # texte brut de tout le devis (pdftotext est rapide et peu gourmand, même sur 100+ pages) ;
+        # le caractère \f sépare les pages
         txt = subprocess.run(["pdftotext", src, "-"], capture_output=True, timeout=240).stdout.decode("utf-8", "ignore")
         pages_txt = txt.split("\f")
         progs = programmes(txt)
+        # annexes à lire : celles dont le titre annonce une liste de rues (« V1 – Liste des rues (PCPR) »)
         street_annexes = set(progs["annexes"]) or {"V1", "V2"}
+        # pages de ces annexes qui contiennent des numéros de plan (l'en-tête « Annexe Vn » change l'annexe courante)
         current, found = None, []
         for i, t in enumerate(pages_txt):
             m = re.search(r"Annexe\s+V\s*(\d)", t)
@@ -1326,11 +1492,13 @@ def dtsi_rows(pdf_bytes):
                 current = "V" + m.group(1)
             if current in street_annexes and re.search(r"PL-VO-\d+", t):
                 found.append((i + 1, current))
+        # lecture fine (mots + traits) de ces pages seulement, avec pdfplumber
         with pdfplumber.open(src) as pdf:
             for pno, annex in found[:12]:
                 for r in parse_annex_page(pdf.pages[pno - 1]):
                     r["annex"] = annex
                     r["page"] = pno
+                    # programme : d'après le type d'intervention de la ligne, sinon d'après le titre de l'annexe
                     r["programme"] = (progs["types"].get(r.get("type")) or progs["annexes"].get(annex) or "PCPR")
                     out.append(r)
     names = []
@@ -1341,6 +1509,7 @@ def dtsi_rows(pdf_bytes):
 
 
 def _prog_name(base, plus):
+    """« PCPR » + « + » éventuel -> « PCPR+ »."""
     return base.upper() + ("+" if plus else "")
 
 
