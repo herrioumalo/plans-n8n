@@ -312,7 +312,8 @@
     tb.innerHTML = "";
     for (const p of j.plans) {
       const tr = document.createElement("tr");
-      const state = p.status === "en cours" && p.step ? p.step : p.status;
+      const state = p.status === "en cours" && p.step ? p.step
+        : (p.status === "terminé" && p.verify ? "terminé - à contrôler manuellement" : p.status);
       const chip = p.status === "terminé" && p.verify ? "warn" : (CHIP[p.status] || "");
       tr.innerHTML = '<td>' + esc(p.name) + (p.message ? '<div class="msg">' + esc(p.message) + '</div>' : '') + '</td>' +
         '<td><span class="chip ' + chip + '">' + esc(state) + '</span>' + (p.source === "gemini" ? ' <span class="note">(Gemini)</span>' : '') + '</td>' +
