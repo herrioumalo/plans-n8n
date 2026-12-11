@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Annotation des plans</title>
+<style>
+  :root {
+    --bg: #f5f4f0; --panel: #ffffff; --ink: #1d1f22; --muted: #6a6f76; --line: #e2e0da;
+    --accent: #1f5f8b; --accent-ink: #ffffff; --accent-soft: #e5eff6;
+    --ok: #2f7d4f; --ok-soft: #e3f2e8; --warn: #9a6a00; --warn-soft: #fbf1d9; --err: #b03a2e; --err-soft: #f8e3e0;
+    --radius: 10px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17191c; --panel: #202327; --ink: #e9e7e2; --muted: #9aa0a7; --line: #33373c;
+      --accent: #6fb0e0; --accent-ink: #0d1b26; --accent-soft: #1d3140;
+      --ok: #6fcf97; --ok-soft: #1d3326; --warn: #e3b25a; --warn-soft: #3a2f17; --err: #ef8a7d; --err-soft: #3d2320;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 26px; margin: 0 0 4px; letter-spacing: -.01em; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; margin-bottom: 16px; }
+  label.field { display: block; font-weight: 600; margin-bottom: 6px; }
+  input[type=text] { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px;
+                     background: var(--bg); color: var(--ink); font: inherit; }
+  .zones { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-top: 16px; }
+  @media (max-width: 720px) { .zones { grid-template-columns: 1fr; } }
+  .zone { border: 2px dashed var(--line); border-radius: var(--radius); padding: 18px; text-align: center;
+          cursor: pointer; transition: border-color .15s, background .15s; min-height: 150px;
+          display: flex; flex-direction: column; justify-content: center; gap: 6px; }
+  .zone:hover, .zone.over { border-color: var(--accent); background: var(--accent-soft); }
+  .zone h2 { font-size: 16px; margin: 0; }
+  .zone p { margin: 0; color: var(--muted); font-size: 13px; }
+  .zone .pick { color: var(--accent); font-weight: 600; }
+  .files { list-style: none; margin: 10px 0 0; padding: 0; text-align: left; max-height: 260px; overflow: auto; }
+  .files li { display: flex; align-items: center; gap: 8px; padding: 5px 2px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .files li:last-child { border-bottom: 0; }
+  .files .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .files .s { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .files button { border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 16px; line-height: 1; padding: 2px 6px; }
+  .files button:hover { color: var(--err); }
+  .count { font-size: 13px; color: var(--muted); margin-top: 8px; text-align: left; }
+  .actions { display: flex; align-items: center; gap: 12px; margin-top: 18px; flex-wrap: wrap; }
+  .btn { border: 0; border-radius: 8px; padding: 11px 20px; font: inherit; font-weight: 600; cursor: pointer;
+         background: var(--accent); color: var(--accent-ink); text-decoration: none; display: inline-block; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+  .note { font-size: 13px; color: var(--muted); }
+  .banner { border-radius: 8px; padding: 10px 12px; font-size: 14px; margin-bottom: 16px; }
+  .banner.warn { background: var(--warn-soft); color: var(--warn); }
+  .banner.err { background: var(--err-soft); color: var(--err); }
+  .bar { height: 8px; background: var(--line); border-radius: 99px; overflow: hidden; margin: 12px 0 6px; }
+  .bar > div { height: 100%; background: var(--accent); width: 0; transition: width .4s; }
+  .head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .head h2 { margin: 0; font-size: 18px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }
+  th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em;
+       padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th.num { text-align: right; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td .msg { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .chip { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; white-space: nowrap;
+          background: var(--line); color: var(--muted); }
+  .chip.run { background: var(--accent-soft); color: var(--accent); }
+  .chip.ok { background: var(--ok-soft); color: var(--ok); }
+  .chip.err { background: var(--err-soft); color: var(--err); }
+  .chip.warn { background: var(--warn-soft); color: var(--warn); }
+  .hidden { display: none !important; }
+  .done { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 14px; }
+  ul.notes { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Annotation des plans</h1>
+  <p class="sub">Déposez les plans PDF et le DTSI-V : chaque plan est annoté (cercles sur les services) et le classeur BILAN est préparé.</p>
+
+  <div id="banner" class="banner hidden"></div>
+
+  <!-- Étape 1 : dépôt -->
+  <section id="form" class="panel">
+    <label class="field" for="project">Nom du projet</label>
+    <input id="project" type="text" placeholder="ex. PA26-096" autocomplete="off">
+
+    <div class="zones">
+      <div class="zone" id="zone-plans" tabindex="0">
+        <h2>Plans PDF</h2>
+        <p>Glissez ici les plans ou un dossier entier,<br>ou <span class="pick">choisissez des fichiers</span>.</p>
+        <ul class="files" id="list-plans"></ul>
+        <div class="count" id="count-plans"></div>
+      </div>
+      <div class="zone" id="zone-dtsi" tabindex="0">
+        <h2>DTSI-V</h2>
+        <p>Le devis, en une ou plusieurs parties.<br><span class="pick">Choisir</span></p>
+        <ul class="files" id="list-dtsi"></ul>
+        <div class="count" id="count-dtsi"></div>
+      </div>
+    </div>
+    <input id="input-plans" type="file" accept="application/pdf,.pdf" multiple hidden>
+    <input id="input-dtsi" type="file" accept="application/pdf,.pdf" multiple hidden>
+
+    <div class="actions">
+      <button class="btn" id="start" disabled>Lancer le traitement</button>
+      <span class="note" id="upload-note"></span>
+    </div>
+  </section>
+
+  <!-- Étape 2 : suivi -->
+  <section id="progress" class="panel hidden">
+    <div class="head">
+      <h2 id="p-title">Traitement</h2>
+      <span class="chip" id="p-status">—</span>
+    </div>
+    <div class="bar"><div id="p-bar"></div></div>
+    <div class="note" id="p-stage"></div>
+    <div class="note" id="p-keep">Gardez cette page ouverte pendant le traitement : le service se met en veille s'il n'est plus consulté.</div>
+
+    <div class="done hidden" id="p-done">
+      <a class="btn" id="p-download" href="#">Télécharger les résultats (.zip)</a>
+      <button class="btn ghost" id="p-new">Nouveau traitement</button>
+    </div>
+
+    <table>
+      <thead><tr><th>Plan</th><th>État</th><th class="num">Services</th><th class="num">À vérifier</th></tr></thead>
+      <tbody id="p-rows"></tbody>
+    </table>
+    <div id="p-dtsi" class="note" style="margin-top:12px"></div>
+    <ul class="notes" id="p-notes"></ul>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const files = { plans: [], dtsi: [] };
+  let info = { gemini: true, max_dtsi_mb: 80 };
+  let timer = null;
+
+  const fmt = (b) => b > 1048576 ? (b / 1048576).toFixed(1) + " Mo" : Math.max(1, Math.round(b / 1024)) + " Ko";
+  const isPdf = (f) => /\.pdf$/i.test(f.name);
+  const isDtsi = (f) => /dtsi/i.test(f.name);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+  function banner(text, kind) {
+    const b = $("banner");
+    if (!text) { b.className = "banner hidden"; return; }
+    b.className = "banner " + (kind || "warn");
+    b.textContent = text;
+  }
+
+  // ---------- état du service
+  fetch("api/info").then((r) => r.json()).then((j) => {
+    info = j;
+    if (!j.gemini) banner("Clé Gemini absente sur le service : les plans récents (avec texte) sont traités normalement, mais les anciens plans sans texte ne pourront pas être lus.", "warn");
+  }).catch(() => {});
+
+  // ---------- dépôt des fichiers
+  function add(kind, list) {
+    for (const f of list) {
+      if (!isPdf(f)) continue;
+      const k = (kind === "plans" && isDtsi(f)) ? "dtsi" : kind;      // un DTSI-V déposé avec les plans va dans sa zone
+      if (files[k].some((x) => x.name === f.name && x.size === f.size)) continue;
+      files[k].push(f);
+    }
+    files.plans.sort((a, b) => a.name.localeCompare(b.name, "fr", { numeric: true }));
+    render();
+  }
+
+  function render() {
+    for (const k of ["plans", "dtsi"]) {
+      const ul = $("list-" + k);
+      ul.innerHTML = "";
+      files[k].forEach((f, i) => {
+        const li = document.createElement("li");
+        const big = k === "dtsi" && f.size > info.max_dtsi_mb * 1048576;
+        li.innerHTML = '<span class="n" title="' + esc(f.name) + '">' + esc(f.name) + '</span>' +
+          (big ? '<span class="chip warn">trop lourd</span>' : '') +
+          '<span class="s">' + fmt(f.size) + '</span><button type="button" title="Retirer">×</button>';
+        li.querySelector("button").addEventListener("click", (e) => { e.stopPropagation(); files[k].splice(i, 1); render(); });
+        ul.appendChild(li);
+      });
+      const tot = files[k].reduce((s, f) => s + f.size, 0);
+      $("count-" + k).textContent = files[k].length ? files[k].length + " fichier" + (files[k].length > 1 ? "s" : "") + " · " + fmt(tot) : "";
+    }
+    $("start").disabled = files.plans.length === 0;
+    const bigs = files.dtsi.filter((f) => f.size > info.max_dtsi_mb * 1048576);
+    $("upload-note").textContent = bigs.length
+      ? "Les fichiers DTSI-V de plus de " + info.max_dtsi_mb + " Mo ne seront pas lus (les annexes des rues sont en général dans la partie la plus légère) : vous pouvez les retirer."
+      : (files.dtsi.length ? "" : (files.plans.length ? "Sans DTSI-V, l'arrondissement, De, À et le VTM seront à compléter." : ""));
+  }
+
+  async function readEntry(entry, out) {
+    if (entry.isFile) {
+      await new Promise((res) => entry.file((f) => { out.push(f); res(); }, res));
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      let batch;
+      do {
+        batch = await new Promise((res) => reader.readEntries(res, () => res([])));
+        for (const e of batch) await readEntry(e, out);
+      } while (batch.length);
+    }
+  }
+
+  function setupZone(kind) {
+    const zone = $("zone-" + kind), input = $("input-" + kind);
+    zone.addEventListener("click", (e) => { if (!e.target.closest("button")) input.click(); });
+    zone.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.click(); } });
+    input.addEventListener("change", () => { add(kind, input.files); input.value = ""; });
+    zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("over"); });
+    zone.addEventListener("dragleave", () => zone.classList.remove("over"));
+    zone.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      zone.classList.remove("over");
+      const items = e.dataTransfer.items;
+      if (items && items.length && items[0].webkitGetAsEntry) {
+        const out = [];
+        const entries = Array.from(items).map((it) => it.webkitGetAsEntry()).filter(Boolean);
+        for (const en of entries) await readEntry(en, out);
+        add(kind, out);
+      } else {
+        add(kind, e.dataTransfer.files);
+      }
+    });
+  }
+  setupZone("plans");
+  setupZone("dtsi");
+
+  // ---------- envoi
+  $("start").addEventListener("click", () => {
+    const fd = new FormData();
+    fd.append("project", $("project").value.trim());
+    files.plans.forEach((f) => fd.append("plans", f, f.name));
+    files.dtsi.forEach((f) => fd.append("dtsi", f, f.name));
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "api/jobs");
+    $("start").disabled = true;
+    banner("");
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) $("upload-note").textContent = "Envoi des fichiers : " + Math.round(100 * e.loaded / e.total) + " %";
+    };
+    xhr.onload = () => {
+      let j = {};
+      try { j = JSON.parse(xhr.responseText); } catch (err) {}
+      if (xhr.status !== 200) {
+        banner(j.error || ("Envoi refusé (erreur " + xhr.status + ")."), "err");
+        $("start").disabled = false;
+        $("upload-note").textContent = "";
+        return;
+      }
+      follow(j.id);
+    };
+    xhr.onerror = () => {
+      banner("Envoi impossible : le service ne répond pas. S'il était en veille, patientez une minute puis réessayez.", "err");
+      $("start").disabled = false;
+      $("upload-note").textContent = "";
+    };
+    $("upload-note").textContent = "Envoi des fichiers…";
+    xhr.send(fd);
+  });
+
+  // ---------- suivi
+  const CHIP = { "en attente": "", "en cours": "run", "terminé": "ok", "erreur": "err" };
+
+  function follow(id) {
+    try { localStorage.setItem("plans-job", id); } catch (e) {}
+    history.replaceState(null, "", "?travail=" + id);
+    $("form").classList.add("hidden");
+    $("progress").classList.remove("hidden");
+    poll(id);
+  }
+
+  async function poll(id) {
+    clearTimeout(timer);
+    let j;
+    try {
+      const r = await fetch("api/jobs/" + id, { cache: "no-store" });
+      j = await r.json();
+      if (!r.ok) throw new Error(j.error || "erreur " + r.status);
+    } catch (e) {
+      if (String(e.message).indexOf("introuvable") >= 0) {
+        banner(e.message, "err");
+        try { localStorage.removeItem("plans-job"); } catch (x) {}
+        return;
+      }
+      timer = setTimeout(() => poll(id), 5000);       // service momentanément injoignable : on réessaie
+      return;
+    }
+    show(j);
+    if (j.status === "en attente" || j.status === "en cours") timer = setTimeout(() => poll(id), 2000);
+  }
+
+  function show(j) {
+    $("p-title").textContent = j.project;
+    const st = $("p-status");
+    st.textContent = j.status === "en attente" && j.position > 1 ? "en attente (" + (j.position - 1) + " avant)" : j.status;
+    st.className = "chip " + (CHIP[j.status] || "");
+    const running = j.plans.some((p) => p.status === "en cours") ? 0.5 : 0;
+    const pct = j.total ? Math.round(100 * (j.done + running) / (j.total + 1)) : 0;   // +1 : DTSI-V et classeur
+    $("p-bar").style.width = (j.status === "terminé" ? 100 : Math.min(pct, 97)) + "%";
+    const mins = Math.floor(j.elapsed / 60), secs = j.elapsed % 60;
+    $("p-stage").textContent = (j.stage || "") + (j.elapsed ? " · " + mins + " min " + String(secs).padStart(2, "0") + " s" : "");
+
+    const tb = $("p-rows");
+    tb.innerHTML = "";
+    for (const p of j.plans) {
+      const tr = document.createElement("tr");
+      const state = p.status === "en cours" && p.step ? p.step : p.status;
+      const chip = p.status === "terminé" && p.verify ? "warn" : (CHIP[p.status] || "");
+      tr.innerHTML = '<td>' + esc(p.name) + (p.message ? '<div class="msg">' + esc(p.message) + '</div>' : '') + '</td>' +
+        '<td><span class="chip ' + chip + '">' + esc(state) + '</span>' + (p.source === "gemini" ? ' <span class="note">(Gemini)</span>' : '') + '</td>' +
+        '<td class="num">' + (p.services == null ? "" : p.services) + '</td>' +
+        '<td class="num">' + (p.verify == null ? "" : p.verify) + '</td>';
+      tb.appendChild(tr);
+    }
+    const d = j.dtsi;
+    $("p-dtsi").textContent = !d.files.length ? "DTSI-V : non fourni."
+      : d.status === "terminé" ? "DTSI-V : " + d.rows + " rues lues dans « " + d.read + " »" + (d.programmes.length ? " · programmes : " + d.programmes.join(", ") : "") + "."
+      : d.status === "erreur" ? "DTSI-V : aucune ligne d'annexe lue."
+      : "DTSI-V : " + d.files.join(", ") + (d.status === "en cours" ? " (lecture en cours)" : " (lu après les plans)");
+    const notes = $("p-notes");
+    notes.innerHTML = "";
+    for (const n of j.notes || []) { const li = document.createElement("li"); li.textContent = n; notes.appendChild(li); }
+
+    $("p-keep").classList.toggle("hidden", j.status === "terminé" || j.status === "erreur");
+    if (j.status === "terminé") {
+      $("p-done").classList.remove("hidden");
+      const a = $("p-download");
+      a.href = "api/jobs/" + j.id + "/download";
+      a.textContent = "Télécharger les résultats (.zip)";
+    } else if (j.status === "erreur") {
+      banner("Le traitement s'est arrêté : " + (j.error || "erreur inconnue"), "err");
+      $("p-done").classList.remove("hidden");
+      $("p-download").classList.add("hidden");
+    }
+  }
+
+  $("p-new").addEventListener("click", () => {
+    try { localStorage.removeItem("plans-job"); } catch (e) {}
+    history.replaceState(null, "", location.pathname);
+    files.plans = []; files.dtsi = [];
+    render();
+    banner("");
+    $("p-download").classList.remove("hidden");
+    $("p-done").classList.add("hidden");
+    $("progress").classList.add("hidden");
+    $("form").classList.remove("hidden");
+    $("upload-note").textContent = "";
+  });
+
+  // ---------- reprise d'un traitement en cours (page rechargée)
+  const q = new URLSearchParams(location.search).get("travail");
+  let saved = null;
+  try { saved = localStorage.getItem("plans-job"); } catch (e) {}
+  if (q || saved) follow(q || saved);
+  render();
+})();
+</script>
+</body>
+</html>

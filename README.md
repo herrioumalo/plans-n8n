@@ -1,29 +1,40 @@
 # Service plans
 
-Service web (FastAPI, Python) qui fait le traitement lourd des plans de construction municipaux en PDF pour le workflow n8n « Plans - annoter un dossier n8n ».
+Service web (FastAPI, Python) qui annote les plans de construction municipaux en PDF et prépare le classeur « BILAN services ».
 
-Pour chaque dossier déposé dans Google Drive, le workflow produit deux résultats dans un sous-dossier `RÉSULTATS` :
+## Utilisation
 
-- chaque plan annoté : un cercle de couleur sur chaque service à ajuster, remplacer ou contourner, et une légende avec les décomptes ;
-- un classeur Excel « BILAN services », sur le modèle `modele.xlsx`.
+Ouvrez **https://plans-n8n.onrender.com/** :
+
+1. Saisissez le nom du projet. Il sert à nommer le classeur et l'archive.
+2. Déposez les plans PDF dans la zone « Plans PDF ». Vous pouvez glisser un dossier entier ; un fichier dont le nom contient « DTSI » est rangé automatiquement dans la zone DTSI-V.
+3. Déposez le DTSI-V, en une ou plusieurs parties. Le service lit la partie qui contient les annexes « Liste des rues ».
+4. Cliquez sur « Lancer le traitement ». La page affiche l'avancement plan par plan.
+5. À la fin, téléchargez l'archive `.zip`. Elle contient chaque plan annoté et le classeur BILAN.
+
+Quelques précautions :
+- **Le service peut être en veille.** Après 15 minutes sans visite, il s'endort ; la première ouverture de la page peut alors prendre environ une minute.
+- **Gardez la page ouverte pendant le traitement.** On peut la recharger, elle reprend le suivi en cours.
+- **Récupérez les résultats rapidement.** Ils sont conservés 6 heures, et sont perdus plus tôt si le service redémarre (mise en veille ou mise à jour).
+- **La page n'a pas de mot de passe.** Toute personne qui connaît l'adresse peut l'utiliser.
 
 ## Déroulement
 
 ```
-Google Drive (nouveau dossier « ... n8n »)
-   │
-   ▼
-n8n : workflow principal ──► pour chaque plan PDF : sous-workflow « traiter un PDF »
-   │                              │
-   │                              ├─ POST /tiles      lecture du plan (texte du PDF, sinon tuiles pour Gemini)
-   │                              ├─ Gemini            seulement pour les plans sans texte (étiquettes, encadré TECHNIQUE)
-   │                              ├─ POST /annotate   cercles + légende, décompte par type
-   │                              └─ dépôt du PDF annoté dans RÉSULTATS
-   │
-   ├─ POST /dtsi       lecture des annexes « Liste des rues » du DTSI-V (sans IA)
-   ├─ POST /xlsx       classeur BILAN services
-   └─ dépôt du classeur dans RÉSULTATS
+Page web (web.py)  ──► dépôt des plans et du DTSI-V ──► file d'attente (un traitement à la fois)
+                                                          │
+pipeline.py, pour chaque plan :                           ▼
+   core.make_tiles   lecture du plan (texte du PDF, sinon tuiles d'image)
+   Gemini            seulement pour les plans sans texte, ou si le texte de l'encadré TECHNIQUE ne suffit pas
+   core.annotate     cercles + légende, décompte par type
+puis :
+   core.dtsi_rows    lecture des annexes du DTSI-V (sans IA)
+   workbook_payload  une ligne par numéro de plan (feuillets F1, F2… fusionnés), données du DTSI-V
+   xlsx_build        classeur BILAN
+   archive .zip      plans annotés + classeur
 ```
+
+Jusqu'en décembre 2026, ces étapes étaient enchaînées par deux workflows n8n. `pipeline.py` reprend exactement la même logique : consignes données à Gemini, règles de lecture, fusion des feuillets, notes de l'onglet VÉRIFIER.
 
 ### Lecture d'un plan (`core.make_tiles`)
 
@@ -32,7 +43,7 @@ n8n : workflow principal ──► pour chaque plan PDF : sous-workflow « trait
    - Les étiquettes des services sont lues directement dans le texte du PDF : un identifiant (`R04`, `P01`, `BV07`…) avec son code d'action (`CTR`, `AJ`, `CGR`…) écrit à côté ou dessous.
    - Le contenu de l'encadré TECHNIQUE est lu de la même façon : planage, couches d'enrobé, GBR.
    - Aucun appel à l'IA n'est nécessaire.
-3. **Plans sans texte (dessin vectorisé) :** les zones de rue sont repérées par leur couleur de remplissage, puis découpées en tuiles de 2400 × 1600 px à 150 dpi, qui se chevauchent. Gemini lit ces tuiles dans n8n.
+3. **Plans sans texte (dessin vectorisé) :** les zones de rue sont repérées par leur couleur de remplissage, puis découpées en tuiles de 2400 × 1600 px à 150 dpi, qui se chevauchent. Gemini lit ces tuiles (voir `pipeline.py`).
 4. **Images de secours :** l'image de l'encadré TECHNIQUE est toujours fournie ; Gemini la lit seulement si le texte n'a pas suffi. Celle du cartouche n'est fournie que si le numéro de plan est introuvable.
 
 ### Annotation (`core.annotate`)
@@ -64,7 +75,10 @@ Les feuilles sont PLANAGE, PAVAGE, AJUSTEMENT, Délai, Min. planage, Signalisati
 
 | Fichier | Contenu |
 |---|---|
-| `app.py` | Routes web et contrôle de la clé d'accès |
+| `app.py` | Application web : routes API (avec clé) et installation de l'interface |
+| `web.py` | Interface : page de dépôt, suivi, téléchargement |
+| `static/index.html` | Page web de dépôt et de suivi |
+| `pipeline.py` | Enchaînement complet d'un traitement (remplace n8n), appels à Gemini, file d'attente |
 | `core.py` | Lecture des plans, annotation, lecture du DTSI-V |
 | `xlsx_build.py` | Construction du classeur Excel |
 | `modele.xlsx` | Gabarit de présentation du classeur (relevé PA26-096) |
@@ -73,7 +87,17 @@ Les feuilles sont PLANAGE, PAVAGE, AJUSTEMENT, Délai, Min. planage, Signalisati
 
 ## Routes
 
-Toutes les routes POST exigent l'en-tête `X-API-Key`, égal à la variable d'environnement `API_KEY`.
+Routes de l'interface, sans mot de passe :
+
+| Route | Rôle |
+|---|---|
+| `GET /` | Page de dépôt et de suivi |
+| `GET /api/info` | Clé Gemini présente ou non, travaux en attente |
+| `POST /api/jobs` | Dépôt : `project`, fichiers `plans` (plusieurs) et `dtsi` (plusieurs) |
+| `GET /api/jobs/{id}` | Avancement du traitement |
+| `GET /api/jobs/{id}/download` | Archive `.zip` des résultats |
+
+Routes techniques, pour les scripts ou l'ancien workflow n8n : elles exigent l'en-tête `X-API-Key`, égal à la variable d'environnement `API_KEY`.
 
 | Route | Entrée | Sortie |
 |---|---|---|
@@ -83,12 +107,15 @@ Toutes les routes POST exigent l'en-tête `X-API-Key`, égal à la variable d'en
 | `POST /dtsi` | `file` : DTSI-V | lignes des annexes, programmes de travaux |
 | `POST /xlsx` | `data` : JSON de tous les plans du dossier | fichier `.xlsx` |
 
-## Hébergement et mise à jour
+## Hébergement et réglages
 
-- **Hébergement :** le service tourne sur Render (offre gratuite, 512 Mo de mémoire). C'est pourquoi les images sont rendues par morceaux.
-- **Mise en veille :** le service s'endort après 15 minutes d'inactivité. n8n appelle `/health` avant chaque étape pour le réveiller.
+- **Hébergement :** le service tourne sur Render (offre gratuite, 512 Mo de mémoire). C'est pourquoi les plans sont traités un par un et les images rendues par morceaux.
 - **Mise à jour :** chaque envoi sur la branche `main` de ce dépôt redéploie automatiquement le service, en 1 à 2 minutes.
-- **Clé d'accès :** la variable d'environnement `API_KEY` se règle dans Render. La même clé doit être enregistrée dans n8n, dans l'identifiant « Header Auth account ».
+- **Variables d'environnement**, à régler dans Render, onglet *Environment* :
+  - `GEMINI_API_KEY` : clé de l'API Gemini (Google AI Studio). Sans elle, les plans récents (avec texte) sont traités normalement, mais les anciens plans sans texte ne sont pas lus.
+  - `GEMINI_MODEL` (facultatif) : modèle Gemini, `gemini-3.5-flash-lite` par défaut.
+  - `API_KEY` : clé des routes techniques.
+- **Limite Gemini :** jamais plus de 14 requêtes par minute. En cas d'erreur 429 ou 5xx, une requête est retentée après 5 s, 5 s, 30 s puis 60 s.
 
 ## Gabarits de plans pris en charge
 

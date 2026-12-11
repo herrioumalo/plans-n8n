@@ -1,9 +1,9 @@
-"""Service web « plans » appelé par le workflow n8n.
+"""Service web « plans » : lecture et annotation des plans de construction municipaux, DTSI-V, classeur BILAN.
 
-Rôle : tout le traitement lourd des PDF (rendu d'images, lecture du texte, dessin des annotations,
-lecture du DTSI-V, construction du classeur Excel) est fait ici, en Python, plutôt que dans n8n.
-n8n se contente d'orchestrer : télécharger les fichiers de Google Drive, appeler ces routes,
-appeler Gemini quand c'est nécessaire, puis déposer les résultats dans le dossier RÉSULTATS.
+Rôle : tout le traitement des plans PDF (lecture, annotation, DTSI-V, classeur Excel) est fait ici, en Python.
+Depuis décembre 2026, le service se suffit à lui-même : la page web (web.py) reçoit les plans et le DTSI-V,
+pipeline.py enchaîne les étapes (autrefois orchestrées par n8n) et la page propose le téléchargement des résultats.
+Les routes ci-dessous, protégées par clé, restent disponibles pour un usage externe (ancien workflow n8n, scripts).
 
 Routes (toutes en POST, sauf /health) :
 - GET  /health   : réveil et vérification du service (sans clé). Render endort le service gratuit
@@ -26,8 +26,10 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import Response
 import core          # lecture des plans, annotation, lecture du DTSI-V
 import xlsx_build    # construction du classeur Excel
+import web           # interface web de dépôt (page + suivi des traitements), voir web.py
 
 app = FastAPI(title="Service plans")
+web.install(app)     # GET / (page), /api/... (dépôt, suivi, téléchargement) : sans mot de passe
 # Clé partagée avec n8n. Si elle est absente de l'environnement, toutes les routes protégées refusent l'accès.
 API_KEY = os.environ.get("API_KEY", "")
 
