@@ -92,6 +92,10 @@ TECH_SCHEMA = {"type": "OBJECT", "properties": {
     "note": {"type": "STRING"}}, "required": ["preparation_sols", "layers"]}
 
 
+class Cancelled(Exception):
+    """Traitement annulé depuis la page."""
+
+
 # ---------------------------------------------------------------- Gemini
 class Gemini:
     """Appels à l'API Gemini, espacés pour ne jamais dépasser 14 requêtes par minute (tous travaux confondus)."""
@@ -112,8 +116,16 @@ class Gemini:
         with urllib.request.urlopen(req, timeout=180) as r:
             return json.loads(r.read().decode("utf-8"))
 
-    def ask(self, prompt, image_b64, mime, schema):
-        """Envoie une image et une consigne ; renvoie le texte JSON de la réponse. Lève une exception si tout échoue."""
+    def ask(self, prompt, image_b64, mime, schema, stop=None):
+        """Envoie une image et une consigne ; renvoie le texte JSON de la réponse. Lève une exception si tout échoue.
+        stop : fonction appelée pendant les attentes ; elle lève une exception pour interrompre (annulation)."""
+        def pause(seconds):
+            end = time.time() + seconds
+            while time.time() < end:
+                if stop:
+                    stop()
+                time.sleep(min(1.0, max(0.0, end - time.time())))
+
         body = {"contents": [{"role": "user", "parts": [{"text": prompt},
                                                          {"inline_data": {"mime_type": mime, "data": image_b64}}]}],
                 "generationConfig": {"temperature": 0, "responseMimeType": "application/json",
@@ -123,7 +135,7 @@ class Gemini:
             with self._lock:                                   # espacement global des requêtes
                 wait = self._last + GEMINI_MIN_INTERVAL - time.time()
                 if wait > 0:
-                    time.sleep(wait)
+                    pause(wait)
                 self._last = time.time()
             try:
                 r = self._post(body)
@@ -139,7 +151,7 @@ class Gemini:
             except Exception as e:                              # réseau, délai dépassé, réponse illisible
                 err = str(e)[:200]
             if attempt < len(GEMINI_WAITS):
-                time.sleep(GEMINI_WAITS[attempt])
+                pause(GEMINI_WAITS[attempt])
         raise RuntimeError(f"Gemini : {err}")
 
 
@@ -184,7 +196,7 @@ def _parse_technique_gemini(txt):
     return planage, layers, gbr, note
 
 
-def process_plan(pdf_bytes, file_name, gemini, step=lambda msg: None):
+def process_plan(pdf_bytes, file_name, gemini, step=lambda msg: None, stop=None):
     """Lit et annote un plan. Renvoie (résumé du plan, octets du PDF annoté).
     Le résumé a la forme produite autrefois par le nœud n8n « Plan summary »."""
     step("lecture du plan")
@@ -207,7 +219,9 @@ def process_plan(pdf_bytes, file_name, gemini, step=lambda msg: None):
         for k, tile in enumerate(tiles, start=1):
             step(f"lecture Gemini {k}/{len(tiles)}")
             try:
-                arr = _json_part(gemini.ask(TILE_PROMPT, tile["image_b64"], tile["mime"], TILE_SCHEMA), "[", "]")
+                arr = _json_part(gemini.ask(TILE_PROMPT, tile["image_b64"], tile["mime"], TILE_SCHEMA, stop), "[", "]")
+            except Cancelled:
+                raise
             except Exception as e:
                 problems.append({"tile": tile["name"], "reason": str(e)[:300]})
                 continue
@@ -233,8 +247,10 @@ def process_plan(pdf_bytes, file_name, gemini, step=lambda msg: None):
     if cart and gemini.available and not PLAN_RE.search(file_name):
         step("lecture du cartouche")
         try:
-            c = _json_part(gemini.ask(CART_PROMPT, cart["image_b64"], cart["mime"], CART_SCHEMA), "{", "}")
+            c = _json_part(gemini.ask(CART_PROMPT, cart["image_b64"], cart["mime"], CART_SCHEMA, stop), "{", "}")
             plan, street = c.get("plan_number") or "", c.get("street") or ""
+        except Cancelled:
+            raise
         except Exception as e:
             problems.append({"tile": "cartouche", "reason": str(e)[:300]})
     if not tiles and not detections:
@@ -258,7 +274,9 @@ def process_plan(pdf_bytes, file_name, gemini, step=lambda msg: None):
             step("lecture Gemini de l'encadré TECHNIQUE")
             try:
                 planage, layers, gbr, note = _parse_technique_gemini(
-                    gemini.ask(TECH_PROMPT, tech["image_b64"], tech.get("mime", "image/jpeg"), TECH_SCHEMA))
+                    gemini.ask(TECH_PROMPT, tech["image_b64"], tech.get("mime", "image/jpeg"), TECH_SCHEMA, stop))
+            except Cancelled:
+                raise
             except Exception as e:
                 note = f"encadré TECHNIQUE non lu : {str(e)[:200]}"
         else:
@@ -384,7 +402,8 @@ class Job:
         self.dtsi_dir = os.path.join(self.dir, "dtsi")
         os.makedirs(self.in_dir, exist_ok=True)
         os.makedirs(self.dtsi_dir, exist_ok=True)
-        self.status = "en attente"          # en attente, en cours, terminé, erreur
+        self.status = "en attente"          # en attente, en cours, terminé, erreur, annulé
+        self.cancel_requested = False
         self.stage = ""
         self.plans = []                     # [{name, status, step, services, verify, source, message}]
         self.dtsi = {"files": [], "status": "", "read": "", "rows": 0, "programmes": []}
@@ -419,8 +438,24 @@ class Job:
                 "position": _queue_position(self.id),
                 "elapsed": round((self.finished or time.time()) - self.started) if self.started else 0}
 
+    def cancel(self):
+        """Demande l'arrêt : effectif tout de suite si le travail attend, sinon à la prochaine étape du plan en cours
+        (au plus quelques secondes, le temps de finir la lecture ou l'annotation commencée)."""
+        self.cancel_requested = True
+        if self.id in _pending:
+            _pending.remove(self.id)
+        if self.status == "en attente":
+            self.status, self.stage, self.finished = "annulé", "Annulé", time.time()
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _check(self):
+        if self.cancel_requested:
+            raise Cancelled()
+
     # -- traitement
     def run(self, gemini):
+        if self.status == "annulé":
+            return
         self.status, self.started = "en cours", time.time()
         out_dir = os.path.join(self.dir, "out")
         os.makedirs(out_dir, exist_ok=True)
@@ -431,11 +466,12 @@ class Job:
                 p["status"] = "en cours"
 
                 def step(msg, p=p):
+                    self._check()
                     p["step"] = msg
                 try:
                     with open(os.path.join(self.in_dir, p["name"]), "rb") as f:
                         data = f.read()
-                    summary, pdf_out = process_plan(data, p["name"], gemini, step)
+                    summary, pdf_out = process_plan(data, p["name"], gemini, step, self._check)
                     del data
                     base = re.sub(r"\.pdf$", "", p["name"], flags=re.I)
                     with open(os.path.join(out_dir, f"{base} - annoté.pdf"), "wb") as f:
@@ -447,13 +483,17 @@ class Job:
                              source=summary["source"],
                              message="; ".join([x["reason"] for x in summary["problems"]]
                                                + ([summary["tech_note"]] if summary["tech_note"] else []))[:400])
+                except Cancelled:
+                    raise
                 except Exception as e:
                     failed.append(p["name"])
                     p.update(status="erreur", step="", message=str(e)[:300])
                     traceback.print_exc()
                 gc.collect()
+                self._check()
 
             # DTSI-V
+            self._check()
             annex_rows, programmes, notes = [], [], []
             if self.dtsi["files"]:
                 self.stage = "Lecture du DTSI-V"
@@ -470,6 +510,7 @@ class Job:
             self.notes += notes
 
             # classeur et archive
+            self._check()
             self.stage = "Création du classeur"
             payload = workbook_payload(results, failed, annex_rows, programmes, notes)
             safe_project = re.sub(r'[<>:"/\\|?*]', "_", self.project)
@@ -483,6 +524,12 @@ class Job:
                     z.write(os.path.join(out_dir, n), n)
             shutil.rmtree(self.in_dir, ignore_errors=True)          # place disque : les originaux ne servent plus
             self.status, self.stage = "terminé", "Terminé"
+        except Cancelled:
+            self.status, self.stage = "annulé", "Annulé"
+            for p in self.plans:
+                if p["status"] in ("en attente", "en cours"):
+                    p.update(status="annulé", step="")
+            shutil.rmtree(self.dir, ignore_errors=True)
         except Exception as e:
             traceback.print_exc()
             self.status, self.error = "erreur", str(e)[:500]

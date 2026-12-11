@@ -6,6 +6,7 @@ Routes (sans mot de passe) :
   POST /api/jobs                   dépôt : champ « project », fichiers « plans » (plusieurs), fichiers « dtsi » (plusieurs)
   GET  /api/jobs/{id}              avancement du travail (interrogé toutes les 2 s par la page)
   GET  /api/jobs/{id}/download     archive .zip : plans annotés + classeur BILAN
+  POST /api/jobs/{id}/cancel       annulation (immédiate si en attente, sinon à la prochaine étape)
 
 Les routes /tiles, /annotate, /dtsi et /xlsx (app.py), protégées par clé, restent disponibles.
 """
@@ -61,6 +62,15 @@ async def job_status(request):
     return JSONResponse(job.to_dict(), headers={"Cache-Control": "no-store"})
 
 
+async def job_cancel(request):
+    job = _job(request)
+    if job is None:
+        return JSONResponse({"error": "Traitement introuvable."}, status_code=404)
+    if job.status in ("en attente", "en cours"):
+        job.cancel()
+    return JSONResponse(job.to_dict())
+
+
 async def job_download(request):
     job = _job(request)
     path = job.result_path() if job else None
@@ -75,6 +85,7 @@ ROUTES = [
     ("/api/jobs", create_job, ["POST"]),
     ("/api/jobs/{job_id}", job_status, ["GET"]),
     ("/api/jobs/{job_id}/download", job_download, ["GET"]),
+    ("/api/jobs/{job_id}/cancel", job_cancel, ["POST"]),
 ]
 
 

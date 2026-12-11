@@ -74,6 +74,14 @@
   .hidden { display: none !important; }
   .done { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 14px; }
   ul.notes { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+  .btn.danger { background: transparent; color: var(--err); border: 1px solid var(--line); }
+  .btn.danger-solid { background: var(--err); color: #fff; }
+  .cancel-row { margin-top: 14px; }
+  dialog { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); color: var(--ink);
+           padding: 22px; max-width: 420px; width: calc(100% - 32px); }
+  dialog::backdrop { background: rgba(0, 0, 0, .35); }
+  dialog p { margin: 0 0 18px; font-size: 16px; }
+  dialog .actions { margin-top: 0; justify-content: flex-end; }
 </style>
 </head>
 <body>
@@ -121,6 +129,10 @@
     <div class="note" id="p-stage"></div>
     <div class="note" id="p-keep">Gardez cette page ouverte pendant le traitement : le service se met en veille s'il n'est plus consulté.</div>
 
+    <div class="cancel-row hidden" id="p-cancel-row">
+      <button class="btn danger" id="p-cancel">Annuler le traitement</button>
+    </div>
+
     <div class="done hidden" id="p-done">
       <a class="btn" id="p-download" href="#">Télécharger les résultats (.zip)</a>
       <button class="btn ghost" id="p-new">Nouveau traitement</button>
@@ -133,6 +145,14 @@
     <div id="p-dtsi" class="note" style="margin-top:12px"></div>
     <ul class="notes" id="p-notes"></ul>
   </section>
+
+  <dialog id="confirm-cancel">
+    <p>Voulez-vous vraiment annuler le traitement et revenir au menu ?</p>
+    <div class="actions">
+      <button class="btn ghost" id="cc-no">Non, continuer</button>
+      <button class="btn danger-solid" id="cc-yes">Oui, annuler</button>
+    </div>
+  </dialog>
 </main>
 
 <script>
@@ -267,9 +287,11 @@
   });
 
   // ---------- suivi
-  const CHIP = { "en attente": "", "en cours": "run", "terminé": "ok", "erreur": "err" };
+  const CHIP = { "en attente": "", "en cours": "run", "terminé": "ok", "erreur": "err", "annulé": "err" };
+  let currentJob = null;
 
   function follow(id) {
+    currentJob = id;
     try { localStorage.setItem("plans-job", id); } catch (e) {}
     history.replaceState(null, "", "?travail=" + id);
     $("form").classList.add("hidden");
@@ -284,6 +306,7 @@
       const r = await fetch("api/jobs/" + id, { cache: "no-store" });
       j = await r.json();
       if (!r.ok) throw new Error(j.error || "erreur " + r.status);
+      if (currentJob !== id) return;                 // traitement quitté (annulé ou nouveau) entre-temps
     } catch (e) {
       if (String(e.message).indexOf("introuvable") >= 0) {
         banner(e.message, "err");
@@ -330,7 +353,9 @@
     notes.innerHTML = "";
     for (const n of j.notes || []) { const li = document.createElement("li"); li.textContent = n; notes.appendChild(li); }
 
-    $("p-keep").classList.toggle("hidden", j.status === "terminé" || j.status === "erreur");
+    const active = j.status === "en attente" || j.status === "en cours";
+    $("p-keep").classList.toggle("hidden", !active);
+    $("p-cancel-row").classList.toggle("hidden", !active);
     if (j.status === "terminé") {
       $("p-done").classList.remove("hidden");
       const a = $("p-download");
@@ -343,7 +368,7 @@
     }
   }
 
-  $("p-new").addEventListener("click", () => {
+  function backToMenu() {
     try { localStorage.removeItem("plans-job"); } catch (e) {}
     history.replaceState(null, "", location.pathname);
     files.plans = []; files.dtsi = [];
@@ -354,7 +379,26 @@
     $("progress").classList.add("hidden");
     $("form").classList.remove("hidden");
     $("upload-note").textContent = "";
+    currentJob = null;
+    clearTimeout(timer);
+  }
+  $("p-new").addEventListener("click", backToMenu);
+
+  // ---------- annulation
+  const dlg = $("confirm-cancel");
+  $("p-cancel").addEventListener("click", () => {
+    if (typeof dlg.showModal === "function") dlg.showModal();
+    else if (window.confirm("Voulez-vous vraiment annuler le traitement et revenir au menu ?")) doCancel();
   });
+  $("cc-no").addEventListener("click", () => dlg.close());
+  $("cc-yes").addEventListener("click", () => { dlg.close(); doCancel(); });
+  async function doCancel() {
+    const id = currentJob;
+    clearTimeout(timer);
+    if (id) { try { await fetch("api/jobs/" + id + "/cancel", { method: "POST" }); } catch (e) {} }
+    backToMenu();
+    banner("Traitement annulé.", "warn");
+  }
 
   // ---------- reprise d'un traitement en cours (page rechargée)
   const q = new URLSearchParams(location.search).get("travail");
